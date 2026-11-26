@@ -1,0 +1,107 @@
+# Markdown Writer
+
+A desktop Markdown editor written in Rust, built on [egui](https://github.com/emilk/egui)/eframe. It looks and feels like a word processor: you write with real bold, italic, headings, lists and tables, and the Markdown symbols stay hidden. The file on disk is still plain Markdown.
+
+![Visual editing mode](shots/live.png)
+
+## Features
+
+- **Three views** (switch with `Cmd/Ctrl + /` or the View menu):
+  - **Visual**: WYSIWYG editing with the Markdown symbols hidden. The cursor steps over them, and Backspace and Delete handle them for you.
+  - **Markdown source**: the raw text with light syntax colouring.
+  - **Reading**: the finished page, read-only.
+- **Formatting**: bold, italic, strikethrough, inline code, links, headings 1–4, bulleted, numbered and to-do lists, quotes, code blocks and divider lines.
+- **Lists that behave like a word processor**: Enter continues a list and ends it on an empty item. Tab and Shift+Tab nest and un-nest items. Clicking a check box ticks a to-do item.
+- **Tables**: insert a table, Tab between cells, Enter adds a row, and the Insert menu adds rows and columns.
+- **Pictures**: insert PNG, JPEG or GIF images, which are shown inline.
+- **Outline panel**: lists the document's headings. Click one to jump to it.
+- **Export**
+  - **PDF** (A4): uses the same layout as the screen, with the real fonts embedded so text stays sharp and selectable. The PDF writer is part of this project, with no external PDF library.
+  - **Web page**: a self-contained HTML file.
+- **Appearance**: light and dark themes, sans-serif (default) or serif font, and a text size from 12 to 26. Proper bold and italic faces are loaded from the system fonts (Georgia and similar on macOS and Windows, DejaVu or Liberation on Linux). If none are found, egui's built-in font is used.
+- **Files**: New, Open, Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
+
+## Building and running
+
+You need a recent stable Rust toolchain.
+
+```sh
+cargo run --release                 # opens with a sample document
+cargo run --release -- notes.md     # opens a file
+```
+
+The binary is `target/release/markdown-writer`.
+
+### Command-line options
+
+| Option | Purpose |
+| --- | --- |
+| `<file>` | Document to open |
+| `--view <live\|source\|reading>` | View to start in (`markdown` also means source) |
+| `--dark` | Start with the dark theme |
+| `--screenshot <file.png>` | Render the window to a PNG without taking focus, then quit |
+| `--export-pdf <file.pdf>` | Export the document to a PDF, then quit |
+
+The screenshot and export options are used for testing. They don't change the recent documents list. The images in [`shots/`](shots/) were made with them.
+
+### Tests
+
+```sh
+cargo test
+```
+
+Unit tests cover the editing operations in `edit.rs` and the recent documents list.
+
+## Keyboard shortcuts
+
+`Cmd` on macOS, `Ctrl` on Windows and Linux.
+
+| Shortcut | Action |
+| --- | --- |
+| Cmd+N / Cmd+O | New / Open |
+| Cmd+S / Cmd+Shift+S | Save / Save As |
+| Cmd+P | Export as PDF |
+| Cmd+B / Cmd+I | Bold / Italic |
+| Cmd+Shift+X | Strikethrough |
+| Cmd+E | Inline code |
+| Cmd+K | Insert or edit a link |
+| Cmd+1 … Cmd+4 | Heading 1–4 |
+| Cmd+0 | Normal text |
+| Cmd+Shift+8 | Bulleted list |
+| Cmd+Shift+7 | Numbered list |
+| Cmd+/ | Switch view (Visual → Markdown → Reading) |
+| Tab / Shift+Tab | Nest or un-nest a list item, or move between table cells |
+
+## Project layout
+
+| File | What it does |
+| --- | --- |
+| [`src/main.rs`](src/main.rs) | Reads the command-line options and sets up the window |
+| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, outline, status bar, editor page, dialogs, file handling, shortcuts |
+| [`src/markdown.rs`](src/markdown.rs) | A small, forgiving Markdown parser: classifies lines and inline spans, builds the outline and word counts, and exports HTML |
+| [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
+| [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |
+| [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
+| [`src/fonts.rs`](src/fonts.rs) | Finds and loads system fonts for real bold and italic text |
+| [`src/recent.rs`](src/recent.rs) | Saves and loads the recent documents list |
+
+The recent documents list is stored in `recent.txt` in the platform's settings folder:
+
+- macOS: `~/Library/Application Support/Markdown Writer/`
+- Windows: `%APPDATA%\Markdown Writer\`
+- Linux: `$XDG_CONFIG_HOME/markdown-writer/`
+
+Set `MDW_CONFIG_DIR` to use a different folder.
+
+## Dependencies
+
+- `eframe` 0.37: GUI
+- `rfd`: native file dialogs
+- `image`: PNG, JPEG and GIF loading, and saving screenshots
+- `ttf-parser`: reading font glyphs for PDF embedding
+- `miniz_oxide`: compressing PDF streams
+- `winit` (macOS only): opens the screenshot window without taking focus
+
+## License
+
+Released under the [MIT License](LICENSE).

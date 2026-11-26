@@ -1,0 +1,64 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod edit;
+mod fonts;
+mod markdown;
+mod pdf;
+mod recent;
+mod style;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result {
+    let mut screenshot: Option<PathBuf> = None;
+    let mut open: Option<PathBuf> = None;
+    let mut start = app::Startup::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--screenshot" {
+            screenshot = args.next().map(PathBuf::from);
+        } else if let Some(v) = a.strip_prefix("--screenshot=") {
+            screenshot = Some(PathBuf::from(v));
+        } else if a == "--dark" {
+            start.dark = true;
+        } else if a == "--export-pdf" {
+            start.export_pdf = args.next().map(PathBuf::from);
+        } else if a == "--view" {
+            start.view = args.next();
+        } else if !a.starts_with("--") {
+            open = Some(PathBuf::from(a));
+        }
+    }
+
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Markdown Writer")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([640.0, 420.0])
+        .with_drag_and_drop(true);
+
+    let mut options = eframe::NativeOptions::default();
+    if screenshot.is_some() {
+        // Open quietly: don't take focus from whatever the person is doing.
+        viewport = viewport.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_window_level(eframe::egui::WindowLevel::AlwaysOnBottom);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            options.event_loop_builder = Some(Box::new(|builder| {
+                use winit::platform::macos::EventLoopBuilderExtMacOS;
+                builder.with_activate_ignoring_other_apps(false);
+            }));
+        }
+        options.run_and_return = true;
+    }
+    options.viewport = viewport;
+
+    eframe::run_native(
+        "Markdown Writer",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::EditorApp::new(cc, open, screenshot, start)))),
+    )
+}
