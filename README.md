@@ -45,6 +45,15 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 This builds the release binary and writes `target\installer\MarkdownWriter-<version>-setup.exe`, taking the version from `Cargo.toml`. The installer is defined in [`installer/markdown-writer.iss`](installer/markdown-writer.iss). It installs for the current user without administrator rights, or for everyone if chosen. It adds a Start menu shortcut and, optionally, a desktop shortcut and an "Open with" entry for `.md` and `.markdown` files. It can be removed from Windows Settings like any other app.
 
+### Mac app
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin   # once
+sh installer/build-mac.sh
+```
+
+This builds a universal `Markdown Writer.app` (Apple silicon and Intel) and a disk image, `target/mac/MarkdownWriter-<version>-mac.dmg`, taking the version from `Cargo.toml`. The app is signed ad hoc, not with an Apple Developer ID, so the first time it's opened macOS asks you to allow it in System Settings → Privacy & Security.
+
 ### Command-line options
 
 | Option | Purpose |
