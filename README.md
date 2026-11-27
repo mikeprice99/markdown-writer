@@ -35,6 +35,16 @@ cargo run --release -- a.md b.md    # opens each file in its own tab
 
 The binary is `target/release/markdown-writer`.
 
+### Windows installer
+
+With [Inno Setup](https://jrsoftware.org/isinfo.php) 6 or later installed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+This builds the release binary and writes `target\installer\MarkdownWriter-<version>-setup.exe`, taking the version from `Cargo.toml`. The installer is defined in [`installer/markdown-writer.iss`](installer/markdown-writer.iss). It installs for the current user without administrator rights, or for everyone if chosen. It adds a Start menu shortcut and, optionally, a desktop shortcut and an "Open with" entry for `.md` and `.markdown` files. It can be removed from Windows Settings like any other app.
+
 ### Command-line options
 
 | Option | Purpose |
