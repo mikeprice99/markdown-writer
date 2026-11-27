@@ -5,12 +5,12 @@ use crate::pdf;
 use crate::recent;
 use crate::style::{self, Deco, Env, Look, Mode, Palette};
 use eframe::egui::{
-    self, text::CCursor, text::CCursorRange, text::LayoutJob, Align, Color32, ColorImage, CornerRadius, Frame, Id, Key,
-    KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Shadow, Shape, Stroke, TextEdit, TextureHandle,
-    TextureOptions, Vec2, ViewportCommand,
+    self, text::CCursor, text::CCursorRange, text::LayoutJob, Align, Align2, Color32, ColorImage, CornerRadius, FontId,
+    Frame, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke,
+    TextEdit, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -55,10 +55,11 @@ Switch to **Markdown** to see and edit every symbol, or **Reading** for the fini
 
 const EDITOR_ID: &str = "md-editor";
 
-#[derive(Clone)]
+/// An action waiting on the "Save changes?" question.
+#[derive(Clone, Copy)]
 enum Pending {
-    New,
-    Open(Option<PathBuf>),
+    /// Close the tab holding the document with this id.
+    Close(u64),
     Quit,
 }
 
@@ -93,10 +94,94 @@ pub struct Startup {
     pub export_pdf: Option<PathBuf>,
 }
 
-pub struct EditorApp {
+/// One open document: a tab.
+struct Doc {
+    /// Stays the same while the tab is open; keys the editor's own state
+    /// (cursor, undo) and scroll position.
+    id: u64,
     text: String,
     saved_text: String,
     path: Option<PathBuf>,
+    pictures: HashMap<String, Picture>,
+    /// Which characters were hidden symbols in the last frame.
+    mask: Vec<bool>,
+    scroll_to: Option<usize>,
+    scroll_top: bool,
+    /// While quitting: the person chose "Don't Save" for this one.
+    discard: bool,
+}
+
+impl Doc {
+    fn new(id: u64, text: String, path: Option<PathBuf>) -> Self {
+        Self {
+            id,
+            saved_text: text.clone(),
+            text,
+            path,
+            pictures: HashMap::new(),
+            mask: Vec::new(),
+            scroll_to: None,
+            scroll_top: true,
+            discard: false,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.text != self.saved_text
+    }
+
+    fn name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Untitled.md".into())
+    }
+
+    fn stem(&self) -> String {
+        let n = self.name();
+        n.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(n)
+    }
+
+    fn editor_id(&self) -> Id {
+        Id::unique((EDITOR_ID, self.id))
+    }
+
+    /// A blank or untouched welcome page, which opening a file can take over
+    /// instead of adding a tab.
+    fn replaceable(&self) -> bool {
+        self.path.is_none() && !self.dirty() && (self.text.is_empty() || self.text == SAMPLE)
+    }
+
+    fn is_file(&self, p: &Path) -> bool {
+        let canon = |q: &Path| std::fs::canonicalize(q).unwrap_or_else(|_| q.to_path_buf());
+        self.path.as_deref().is_some_and(|q| canon(q) == canon(p))
+    }
+
+    fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
+        let len = self.text.chars().count();
+        egui::TextEdit::load_state(ctx, self.editor_id())
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| (r.secondary.index.0.min(len), r.primary.index.0.min(len)))
+            .unwrap_or((len, len))
+    }
+
+    fn set_cursor(&self, ctx: &egui::Context, sel: (usize, usize)) {
+        let id = self.editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
+        egui::TextEdit::store_state(ctx, id, state);
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
+pub struct EditorApp {
+    /// The open documents, in tab order. Never empty.
+    docs: Vec<Doc>,
+    active: usize,
+    next_id: u64,
+    /// Scroll the tab strip to show the active tab.
+    tab_scroll: bool,
     mode: Mode,
     dark: bool,
     face: Face,
@@ -107,16 +192,11 @@ pub struct EditorApp {
     allow_close: bool,
     message: Option<(String, f64)>,
     title: String,
-    scroll_to: Option<usize>,
     shot: Option<Shot>,
     first_frame: bool,
     applied_dark: Option<bool>,
-    pictures: HashMap<String, Picture>,
-    /// Which characters were hidden symbols in the last frame.
-    mask: Vec<bool>,
     link: Option<LinkDialog>,
     export_pdf: Option<PathBuf>,
-    scroll_top: bool,
     /// Recently used documents, newest first.
     recent: Vec<PathBuf>,
     /// Picture-taking or test export: don't touch the recent list.
@@ -124,13 +204,14 @@ pub struct EditorApp {
 }
 
 impl EditorApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>, screenshot: Option<PathBuf>, start: Startup) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, open: Vec<PathBuf>, screenshot: Option<PathBuf>, start: Startup) -> Self {
         let fonts = fonts::install(&cc.egui_ctx);
         let quiet = screenshot.is_some() || start.export_pdf.is_some();
         let mut app = Self {
-            text: SAMPLE.to_string(),
-            saved_text: SAMPLE.to_string(),
-            path: None,
+            docs: vec![Doc::new(0, SAMPLE.to_string(), None)],
+            active: 0,
+            next_id: 0,
+            tab_scroll: false,
             mode: match start.view.as_deref() {
                 Some("source") | Some("markdown") => Mode::Source,
                 Some("reading") => Mode::Reading,
@@ -145,7 +226,6 @@ impl EditorApp {
             allow_close: false,
             message: None,
             title: String::new(),
-            scroll_to: None,
             shot: screenshot.map(|path| Shot {
                 path,
                 frames: 0,
@@ -154,20 +234,32 @@ impl EditorApp {
             }),
             first_frame: true,
             applied_dark: None,
-            pictures: HashMap::new(),
-            mask: Vec::new(),
             link: None,
             export_pdf: start.export_pdf,
-            scroll_top: false,
             recent: recent::load(),
             quiet,
         };
-        if let Some(p) = open {
-            if app.load(p.clone()) && !app.quiet {
-                recent::push(&mut app.recent, &p);
-            }
+        let mut all_ok = true;
+        for p in open {
+            all_ok &= app.open_path(&cc.egui_ctx, p);
+        }
+        if all_ok {
+            app.message = None;
         }
         app
+    }
+
+    fn doc(&self) -> &Doc {
+        &self.docs[self.active]
+    }
+
+    fn doc_mut(&mut self) -> &mut Doc {
+        &mut self.docs[self.active]
+    }
+
+    fn make_doc(&mut self, text: String, path: Option<PathBuf>) -> Doc {
+        self.next_id += 1;
+        Doc::new(self.next_id, text, path)
     }
 
     fn palette(&self) -> Palette {
@@ -188,103 +280,151 @@ impl EditorApp {
         }
     }
 
-    fn dirty(&self) -> bool {
-        self.text != self.saved_text
-    }
-
-    fn doc_name(&self) -> String {
-        self.path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Untitled.md".into())
-    }
-
-    fn doc_stem(&self) -> String {
-        let n = self.doc_name();
-        n.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(n)
-    }
-
     fn say(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
         self.message = Some((msg.into(), ctx.input(|i| i.time) + 4.0));
     }
 
+    // ------------------------------------------------------------ tabs
+
+    fn focus_editor(&self, ctx: &egui::Context) {
+        let id = self.doc().editor_id();
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    fn switch_tab(&mut self, ctx: &egui::Context, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        if i != self.active {
+            self.active = i;
+            self.tab_scroll = true;
+            self.link = None;
+        }
+        self.focus_editor(ctx);
+    }
+
+    /// Move to the next tab (or the previous one), wrapping around.
+    fn cycle_tab(&mut self, ctx: &egui::Context, back: bool) {
+        let n = self.docs.len();
+        let i = if back { (self.active + n - 1) % n } else { (self.active + 1) % n };
+        self.switch_tab(ctx, i);
+    }
+
+    fn new_tab(&mut self, ctx: &egui::Context) {
+        let d = self.make_doc(String::new(), None);
+        self.docs.insert(self.active + 1, d);
+        self.active += 1;
+        self.tab_scroll = true;
+        self.link = None;
+        self.set_cursor(ctx, (0, 0));
+    }
+
+    /// Show a newly opened document: in place of a blank or welcome tab,
+    /// otherwise in a new tab next to the current one.
+    fn add_doc(&mut self, doc: Doc) {
+        if self.doc().replaceable() {
+            self.docs[self.active] = doc;
+        } else {
+            self.docs.insert(self.active + 1, doc);
+            self.active += 1;
+        }
+        self.tab_scroll = true;
+        self.link = None;
+    }
+
+    /// Close a tab without asking. Closing the last one leaves a blank document.
+    fn close_tab(&mut self, ctx: &egui::Context, i: usize) {
+        if i >= self.docs.len() {
+            return;
+        }
+        let id = self.docs.remove(i).editor_id();
+        ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+        if self.docs.is_empty() {
+            let d = self.make_doc(String::new(), None);
+            self.docs.push(d);
+        }
+        if self.active > i {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.docs.len() - 1);
+        self.tab_scroll = true;
+        self.link = None;
+        self.focus_editor(ctx);
+    }
+
     // ------------------------------------------------------------ files
 
-    fn load(&mut self, p: PathBuf) -> bool {
+    fn do_open(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        let paths = match path {
+            Some(p) => vec![p],
+            None => rfd::FileDialog::new()
+                .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
+                .add_filter("All files", &["*"])
+                .pick_files()
+                .unwrap_or_default(),
+        };
+        for p in paths {
+            self.open_path(ctx, p);
+        }
+    }
+
+    /// Open a file in a tab, or go to its tab when it's already open.
+    fn open_path(&mut self, ctx: &egui::Context, p: PathBuf) -> bool {
+        if let Some(i) = self.docs.iter().position(|d| d.is_file(&p)) {
+            self.switch_tab(ctx, i);
+            let n = self.doc().name();
+            self.say(ctx, format!("{n} is already open"));
+            return true;
+        }
         match std::fs::read(&p) {
             Ok(bytes) => {
                 let t = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-                self.text = t.clone();
-                self.saved_text = t;
-                self.path = Some(p);
-                self.scroll_top = true;
-                self.message = None;
-                self.pictures.clear();
-                self.mask.clear();
+                if !self.quiet {
+                    recent::push(&mut self.recent, &p);
+                }
+                let doc = self.make_doc(t, Some(p));
+                self.add_doc(doc);
+                self.set_cursor(ctx, (0, 0));
+                let n = self.doc().name();
+                self.say(ctx, format!("Opened {n}"));
                 true
             }
             Err(e) => {
-                self.message = Some((format!("Couldn't open the file: {e}"), f64::MAX));
+                if self.recent.contains(&p) {
+                    recent::remove(&mut self.recent, &p);
+                    self.say(ctx, "That file couldn't be found, so it was taken off the recent list");
+                } else {
+                    self.message = Some((format!("Couldn't open the file: {e}"), f64::MAX));
+                }
                 false
             }
         }
     }
 
-    fn do_new(&mut self, ctx: &egui::Context) {
-        self.text.clear();
-        self.saved_text.clear();
-        self.path = None;
-        self.pictures.clear();
-        self.mask.clear();
-        self.set_cursor(ctx, (0, 0));
-        self.say(ctx, "New document");
-    }
-
-    fn do_open(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
-        let path = path.or_else(|| {
-            rfd::FileDialog::new()
-                .add_filter("Markdown", &["md", "markdown", "mdown", "txt"])
-                .add_filter("All files", &["*"])
-                .pick_file()
-        });
-        if let Some(p) = path {
-            if self.load(p.clone()) {
-                if !self.quiet {
-                    recent::push(&mut self.recent, &p);
-                }
-                self.set_cursor(ctx, (0, 0));
-                let n = self.doc_name();
-                self.say(ctx, format!("Opened {n}"));
-            } else if self.recent.contains(&p) {
-                recent::remove(&mut self.recent, &p);
-                self.say(ctx, "That file couldn't be found, so it was taken off the recent list");
-            }
-        }
-    }
-
-    /// Returns true when the document was written.
+    /// Save the current tab. Returns true when the document was written.
     fn save(&mut self, ctx: &egui::Context, force_dialog: bool) -> bool {
-        let path = if force_dialog || self.path.is_none() {
+        let doc = self.doc();
+        let path = if force_dialog || doc.path.is_none() {
             rfd::FileDialog::new()
                 .add_filter("Markdown", &["md"])
-                .set_file_name(self.doc_name())
+                .set_file_name(doc.name())
                 .save_file()
         } else {
-            self.path.clone()
+            doc.path.clone()
         };
         let Some(p) = path else { return false };
-        match std::fs::write(&p, &self.text) {
+        match std::fs::write(&p, &doc.text) {
             Ok(()) => {
-                self.saved_text = self.text.clone();
-                if self.path.as_ref().map(|o| o.parent()) != Some(p.parent()) {
-                    self.pictures.clear();
-                }
                 if !self.quiet {
                     recent::push(&mut self.recent, &p);
                 }
-                self.path = Some(p);
-                let n = self.doc_name();
+                let doc = self.doc_mut();
+                doc.saved_text = doc.text.clone();
+                if doc.path.as_ref().map(|o| o.parent()) != Some(p.parent()) {
+                    doc.pictures.clear();
+                }
+                doc.path = Some(p);
+                let n = doc.name();
                 self.say(ctx, format!("Saved {n}"));
                 true
             }
@@ -296,13 +436,13 @@ impl EditorApp {
     }
 
     fn export_html(&mut self, ctx: &egui::Context) {
-        let stem = self.doc_stem();
+        let stem = self.doc().stem();
         if let Some(p) = rfd::FileDialog::new()
             .add_filter("Web page", &["html"])
             .set_file_name(format!("{stem}.html"))
             .save_file()
         {
-            let html = markdown::to_html(&self.text, &stem);
+            let html = markdown::to_html(&self.doc().text, &stem);
             match std::fs::write(&p, html) {
                 Ok(()) => self.say(ctx, "Exported as a web page"),
                 Err(e) => self.say(ctx, format!("Couldn't export: {e}")),
@@ -311,7 +451,8 @@ impl EditorApp {
     }
 
     fn pdf_bytes(&mut self, ctx: &egui::Context) -> Vec<u8> {
-        self.ensure_pictures(ctx);
+        self.doc_mut().ensure_pictures(ctx);
+        let doc = self.doc();
         // Lay out four times larger, then scale down: keeps letter spacing exact.
         let scale = 4.0;
         let look = Look {
@@ -322,17 +463,17 @@ impl EditorApp {
             unit: scale * 0.75,
         };
         let wrap = pdf::content_width() * scale;
-        let sizes = self.picture_sizes();
+        let sizes = doc.picture_sizes();
         let measure = |job: LayoutJob| ctx.fonts_mut(|f| f.layout_job(job)).size().x;
         let env = Env {
             measure: &measure,
             images: &sizes,
         };
-        let job = style::layout(&self.text, &look, Mode::Reading, wrap, &env);
+        let job = style::layout(&doc.text, &look, Mode::Reading, wrap, &env);
         let galley = ctx.fonts_mut(|f| f.layout_job(job));
-        let lines = markdown::lines(&self.text);
-        let decos = style::decorations(&self.text, &lines, &galley, Pos2::ZERO, wrap, &look, Mode::Reading, &sizes);
-        let imgs: HashMap<String, Arc<ColorImage>> = self
+        let lines = markdown::lines(&doc.text);
+        let decos = style::decorations(&doc.text, &lines, &galley, Pos2::ZERO, wrap, &look, Mode::Reading, &sizes);
+        let imgs: HashMap<String, Arc<ColorImage>> = doc
             .pictures
             .iter()
             .filter_map(|(k, v)| match v {
@@ -340,11 +481,11 @@ impl EditorApp {
                 Picture::Failed => None,
             })
             .collect();
-        pdf::render(&galley, &decos, &imgs, &self.doc_stem(), look.palette.muted, 1.0 / scale)
+        pdf::render(&galley, &decos, &imgs, &doc.stem(), look.palette.muted, 1.0 / scale)
     }
 
     fn export_pdf(&mut self, ctx: &egui::Context, to: Option<PathBuf>) {
-        let stem = self.doc_stem();
+        let stem = self.doc().stem();
         let path = to.or_else(|| {
             rfd::FileDialog::new()
                 .add_filter("PDF document", &["pdf"])
@@ -360,25 +501,38 @@ impl EditorApp {
         }
     }
 
+    /// Close a tab or quit, first asking about unsaved changes. Quitting
+    /// asks about each edited document in turn.
     fn request(&mut self, ctx: &egui::Context, action: Pending) {
-        if self.dirty() {
-            self.pending = Some(action);
-        } else {
-            self.run(ctx, action);
-        }
-    }
-
-    fn run(&mut self, ctx: &egui::Context, action: Pending) {
         match action {
-            Pending::New => self.do_new(ctx),
-            Pending::Open(p) => self.do_open(ctx, p),
+            Pending::Close(id) => {
+                let Some(i) = self.docs.iter().position(|d| d.id == id) else { return };
+                if self.docs[i].dirty() {
+                    self.switch_tab(ctx, i);
+                    self.pending = Some(action);
+                } else {
+                    self.close_tab(ctx, i);
+                }
+            }
             Pending::Quit => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                if let Some(i) = self.docs.iter().position(|d| d.dirty() && !d.discard) {
+                    self.switch_tab(ctx, i);
+                    self.pending = Some(action);
+                } else {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
             }
         }
     }
 
+    fn close_current(&mut self, ctx: &egui::Context) {
+        let id = self.doc().id;
+        self.request(ctx, Pending::Close(id));
+    }
+}
+
+impl Doc {
     // ------------------------------------------------------------ pictures
 
     fn resolve_picture(&self, url: &str) -> Option<PathBuf> {
@@ -434,314 +588,10 @@ impl EditorApp {
             .collect()
     }
 
-    fn insert_picture(&mut self, ctx: &egui::Context) {
-        let Some(p) = rfd::FileDialog::new()
-            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif"])
-            .pick_file()
-        else {
-            return;
-        };
-        let rel = self
-            .path
-            .as_ref()
-            .and_then(|d| d.parent())
-            .and_then(|dir| p.strip_prefix(dir).ok().map(|r| r.to_path_buf()))
-            .unwrap_or_else(|| p.clone());
-        let addr = rel.to_string_lossy().replace('\\', "/").replace(' ', "%20");
-        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
-        let md = format!("![{name}]({addr})");
-        self.apply(ctx, |t, s| {
-            let at = s.0.max(s.1);
-            let bi = edit::byte_at(t, at);
-            let ls = t[..bi].rfind('\n').map(|i| i + 1).unwrap_or(0);
-            let le = t[bi..].find('\n').map(|i| bi + i).unwrap_or(t.len());
-            let empty = t[ls..le].trim().is_empty();
-            let (pos, ins) = if empty { (ls, format!("{md}\n")) } else { (le, format!("\n\n{md}\n")) };
-            let pc = edit::char_at(t, pos);
-            t.insert_str(pos, &ins);
-            let c = pc + ins.chars().count();
-            Change { sel: (c, c) }
-        });
-    }
-
-    // ------------------------------------------------------------ editing helpers
-
-    fn editor_id() -> Id {
-        Id::unique(EDITOR_ID)
-    }
-
-    fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
-        let len = self.text.chars().count();
-        egui::TextEdit::load_state(ctx, Self::editor_id())
-            .and_then(|s| s.cursor.char_range())
-            .map(|r| (r.secondary.index.0.min(len), r.primary.index.0.min(len)))
-            .unwrap_or((len, len))
-    }
-
-    fn set_cursor(&self, ctx: &egui::Context, sel: (usize, usize)) {
-        let id = Self::editor_id();
-        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
-        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
-        egui::TextEdit::store_state(ctx, id, state);
-        ctx.memory_mut(|m| m.request_focus(id));
-    }
-
-    fn apply(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut String, (usize, usize)) -> Change) {
-        if self.mode == Mode::Reading {
-            self.mode = Mode::Live;
-        }
-        let sel = self.selection(ctx);
-        let ch = f(&mut self.text, sel);
-        self.set_cursor(ctx, ch.sel);
-    }
-
-    fn bold(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "**", "**", "bold text"));
-    }
-    fn italic(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "*", "*", "italic text"));
-    }
-    fn strike(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "~~", "~~", "struck text"));
-    }
-    fn code(&mut self, ctx: &egui::Context) {
-        self.apply(ctx, |t, s| edit::wrap(t, s, "`", "`", "code"));
-    }
-    fn block(&mut self, ctx: &egui::Context, b: Block) {
-        self.apply(ctx, |t, s| edit::set_block(t, s, b));
-    }
-    fn insert(&mut self, ctx: &egui::Context, text: &'static str, offset: usize) {
-        self.apply(ctx, |t, s| edit::insert_block(t, s.0.max(s.1), text, offset));
-    }
-    fn insert_table(&mut self, ctx: &egui::Context) {
-        self.insert(ctx, "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|   |   |   |", 2);
-    }
-    fn add_column(&mut self, ctx: &egui::Context) {
-        let sel = self.selection(ctx);
-        if let Some(ch) = edit::table_add_column(&mut self.text, sel.1) {
-            self.set_cursor(ctx, ch.sel);
-        } else {
-            self.say(ctx, "Put the cursor in a table first");
-        }
-    }
-    fn add_row(&mut self, ctx: &egui::Context) {
-        let sel = self.selection(ctx);
-        if let Some(ch) = edit::table_enter(&mut self.text, sel.1) {
-            self.set_cursor(ctx, ch.sel);
-        } else {
-            self.say(ctx, "Put the cursor in a table first");
-        }
-    }
-
-    fn open_link_dialog(&mut self, ctx: &egui::Context) {
-        if self.mode == Mode::Reading {
-            self.mode = Mode::Live;
-        }
-        let sel = self.selection(ctx);
-        let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
-        let byte = edit::byte_at(&self.text, b);
-        if let Some((s, e, label, url)) = markdown::link_at(&self.text, byte) {
-            self.link = Some(LinkDialog {
-                label: markdown::plain_text(&label),
-                url,
-                replace: Some((s, e)),
-                sel,
-                focused: false,
-            });
-        } else {
-            let picked: String = self.text.chars().skip(a).take(b - a).collect();
-            let looks_like_url = picked.starts_with("http://") || picked.starts_with("https://");
-            self.link = Some(LinkDialog {
-                label: if looks_like_url { String::new() } else { picked.clone() },
-                url: if looks_like_url { picked } else { "https://".into() },
-                replace: None,
-                sel: (a, b),
-                focused: false,
-            });
-        }
-    }
-
-    fn link_dialog(&mut self, ctx: &egui::Context) {
-        let Some(dlg) = &mut self.link else { return };
-        let mut result: Option<Option<String>> = None; // Some(Some(md)) apply, Some(None) cancel
-        let mut remove = false;
-        egui::Modal::new(Id::unique("link-dialog")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading(if dlg.replace.is_some() { "Edit link" } else { "Add link" });
-            ui.add_space(6.0);
-            egui::Grid::new("link-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-                ui.label("Text");
-                let r = ui.add(TextEdit::singleline(&mut dlg.label).desired_width(280.0).hint_text("Words to show"));
-                if !dlg.focused {
-                    if dlg.label.is_empty() {
-                        r.request_focus();
-                    }
-                }
-                ui.end_row();
-                ui.label("Address");
-                let r2 = ui.add(TextEdit::singleline(&mut dlg.url).desired_width(280.0).hint_text("https://…"));
-                if !dlg.focused {
-                    if !dlg.label.is_empty() {
-                        r2.request_focus();
-                    }
-                    dlg.focused = true;
-                }
-                ui.end_row();
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let ok = ui.button("  OK  ").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
-                if ok {
-                    let url = dlg.url.trim().to_string();
-                    let label = if dlg.label.trim().is_empty() { url.clone() } else { dlg.label.trim().to_string() };
-                    if url.is_empty() || url == "https://" {
-                        result = Some(Some(label));
-                    } else {
-                        result = Some(Some(format!("[{label}]({})", url.replace(' ', "%20"))));
-                    }
-                }
-                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                    result = Some(None);
-                }
-                if dlg.replace.is_some() && ui.button("Remove link").clicked() {
-                    remove = true;
-                    result = Some(Some(dlg.label.clone()));
-                }
-            });
-        });
-        let _ = remove;
-        if let Some(r) = result {
-            let dlg = self.link.take().unwrap();
-            if let Some(md) = r {
-                let (start, end) = match dlg.replace {
-                    Some((s, e)) => (s, e),
-                    None => (edit::byte_at(&self.text, dlg.sel.0), edit::byte_at(&self.text, dlg.sel.1)),
-                };
-                self.text.replace_range(start..end, &md);
-                let c = edit::char_at(&self.text, start) + md.chars().count();
-                self.set_cursor(ctx, (c, c));
-            } else {
-                self.set_cursor(ctx, dlg.sel);
-            }
-        }
-    }
-
-    /// Formatting at the cursor, for lighting up toolbar buttons.
-    fn current_format(&self, ctx: &egui::Context) -> (markdown::Flags, Option<LineKind>, bool) {
-        let (_, c) = self.selection(ctx);
-        let b = edit::byte_at(&self.text, c);
-        let lines = markdown::lines(&self.text);
-        let Some(l) = lines.iter().find(|l| b >= l.range.start && b <= l.range.end) else {
-            return (Default::default(), None, false);
-        };
-        let raw = &self.text[l.range.clone()];
-        let cs = l.content_start.min(raw.len());
-        let off = (b - l.range.start).saturating_sub(cs);
-        if b - l.range.start < cs || matches!(l.kind, LineKind::Code | LineKind::Fence) {
-            return (Default::default(), Some(l.kind), l.kind == LineKind::Code);
-        }
-        let content = &raw[cs..];
-        (markdown::flags_at(content, off), Some(l.kind), markdown::code_at(content, off))
-    }
-
-    // ------------------------------------------------------------ input
-
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        let cmd = Modifiers::COMMAND;
-        let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
-        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&sc(m, k)));
-        if hit(cmd | Modifiers::SHIFT, Key::S) {
-            self.save(ctx, true);
-        }
-        if hit(cmd, Key::S) {
-            self.save(ctx, false);
-        }
-        if hit(cmd, Key::O) {
-            self.request(ctx, Pending::Open(None));
-        }
-        if hit(cmd, Key::N) {
-            self.request(ctx, Pending::New);
-        }
-        if hit(cmd, Key::P) {
-            self.export_pdf(ctx, None);
-        }
-        if hit(cmd, Key::B) {
-            self.bold(ctx);
-        }
-        if hit(cmd, Key::I) {
-            self.italic(ctx);
-        }
-        if hit(cmd, Key::K) {
-            self.open_link_dialog(ctx);
-        }
-        if hit(cmd | Modifiers::SHIFT, Key::X) {
-            self.strike(ctx);
-        }
-        if hit(cmd, Key::E) {
-            self.code(ctx);
-        }
-        for (k, n) in [(Key::Num1, 1), (Key::Num2, 2), (Key::Num3, 3), (Key::Num4, 4)] {
-            if hit(cmd, k) {
-                self.block(ctx, Block::Heading(n));
-            }
-        }
-        if hit(cmd, Key::Num0) {
-            self.block(ctx, Block::Paragraph);
-        }
-        if hit(cmd | Modifiers::SHIFT, Key::Num8) {
-            self.block(ctx, Block::Bullet);
-        }
-        if hit(cmd | Modifiers::SHIFT, Key::Num7) {
-            self.block(ctx, Block::Numbered);
-        }
-        if hit(cmd, Key::Slash) {
-            self.mode = match self.mode {
-                Mode::Live => Mode::Source,
-                Mode::Source => Mode::Reading,
-                Mode::Reading => Mode::Live,
-            };
-        }
-
-        // Keys that behave like a word processor.
-        let id = Self::editor_id();
-        if self.mode == Mode::Reading || !ctx.memory(|m| m.has_focus(id)) {
-            return;
-        }
-        let sel = self.selection(ctx);
-        if sel.0 != sel.1 {
-            return;
-        }
-        let c = sel.0;
-        let pressed = |k: Key, m: Modifiers| ctx.input(|i| i.key_pressed(k) && i.modifiers.matches_exact(m));
-        let mut t = self.text.clone();
-        let mut done: Option<(Change, Key, Modifiers)> = None;
-        if pressed(Key::Enter, Modifiers::NONE) {
-            let r = edit::table_enter(&mut t, c)
-                .or_else(|| edit::block_start_enter(&mut t, c))
-                .or_else(|| edit::list_enter(&mut t, c));
-            done = r.map(|ch| (ch, Key::Enter, Modifiers::NONE));
-        } else if pressed(Key::Tab, Modifiers::NONE) {
-            let r = edit::table_tab(&mut t, c, false).or_else(|| edit::indent_line(&mut t, c, false));
-            done = r.map(|ch| (ch, Key::Tab, Modifiers::NONE));
-        } else if pressed(Key::Tab, Modifiers::SHIFT) {
-            let r = edit::table_tab(&mut t, c, true).or_else(|| edit::indent_line(&mut t, c, true));
-            done = r.map(|ch| (ch, Key::Tab, Modifiers::SHIFT));
-        } else if self.mode == Mode::Live && pressed(Key::Backspace, Modifiers::NONE) {
-            done = edit::smart_backspace(&mut t, c, &self.mask).map(|ch| (ch, Key::Backspace, Modifiers::NONE));
-        } else if self.mode == Mode::Live && pressed(Key::Delete, Modifiers::NONE) {
-            done = edit::smart_delete(&mut t, c, &self.mask).map(|ch| (ch, Key::Delete, Modifiers::NONE));
-        }
-        if let Some((ch, key, m)) = done {
-            ctx.input_mut(|i| i.consume_key(m, key));
-            self.text = t;
-            self.set_cursor(ctx, ch.sel);
-        }
-    }
-
     /// After the editor moved the cursor: step over hidden symbols so every
     /// arrow press moves visibly, and never leave the cursor inside one.
     fn fix_cursor(&self, ctx: &egui::Context, prev: usize, text_changed: bool) {
-        let id = Self::editor_id();
+        let id = self.editor_id();
         let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return };
         let Some(range) = state.cursor.char_range() else { return };
         let mask = &self.mask;
@@ -812,6 +662,318 @@ impl EditorApp {
             egui::TextEdit::store_state(ctx, id, state);
         }
     }
+}
+
+impl EditorApp {
+    fn insert_picture(&mut self, ctx: &egui::Context) {
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        let rel = self
+            .doc()
+            .path
+            .as_ref()
+            .and_then(|d| d.parent())
+            .and_then(|dir| p.strip_prefix(dir).ok().map(|r| r.to_path_buf()))
+            .unwrap_or_else(|| p.clone());
+        let addr = rel.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "picture".into());
+        let md = format!("![{name}]({addr})");
+        self.apply(ctx, |t, s| {
+            let at = s.0.max(s.1);
+            let bi = edit::byte_at(t, at);
+            let ls = t[..bi].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let le = t[bi..].find('\n').map(|i| bi + i).unwrap_or(t.len());
+            let empty = t[ls..le].trim().is_empty();
+            let (pos, ins) = if empty { (ls, format!("{md}\n")) } else { (le, format!("\n\n{md}\n")) };
+            let pc = edit::char_at(t, pos);
+            t.insert_str(pos, &ins);
+            let c = pc + ins.chars().count();
+            Change { sel: (c, c) }
+        });
+    }
+
+    // ------------------------------------------------------------ editing helpers
+
+    fn selection(&self, ctx: &egui::Context) -> (usize, usize) {
+        self.doc().selection(ctx)
+    }
+
+    fn set_cursor(&self, ctx: &egui::Context, sel: (usize, usize)) {
+        self.doc().set_cursor(ctx, sel);
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut String, (usize, usize)) -> Change) {
+        if self.mode == Mode::Reading {
+            self.mode = Mode::Live;
+        }
+        let doc = self.doc_mut();
+        let sel = doc.selection(ctx);
+        let ch = f(&mut doc.text, sel);
+        doc.set_cursor(ctx, ch.sel);
+    }
+
+    fn bold(&mut self, ctx: &egui::Context) {
+        self.apply(ctx, |t, s| edit::wrap(t, s, "**", "**", "bold text"));
+    }
+    fn italic(&mut self, ctx: &egui::Context) {
+        self.apply(ctx, |t, s| edit::wrap(t, s, "*", "*", "italic text"));
+    }
+    fn strike(&mut self, ctx: &egui::Context) {
+        self.apply(ctx, |t, s| edit::wrap(t, s, "~~", "~~", "struck text"));
+    }
+    fn code(&mut self, ctx: &egui::Context) {
+        self.apply(ctx, |t, s| edit::wrap(t, s, "`", "`", "code"));
+    }
+    fn block(&mut self, ctx: &egui::Context, b: Block) {
+        self.apply(ctx, |t, s| edit::set_block(t, s, b));
+    }
+    fn insert(&mut self, ctx: &egui::Context, text: &'static str, offset: usize) {
+        self.apply(ctx, |t, s| edit::insert_block(t, s.0.max(s.1), text, offset));
+    }
+    fn insert_table(&mut self, ctx: &egui::Context) {
+        self.insert(ctx, "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|   |   |   |", 2);
+    }
+    fn add_column(&mut self, ctx: &egui::Context) {
+        let sel = self.selection(ctx);
+        if let Some(ch) = edit::table_add_column(&mut self.doc_mut().text, sel.1) {
+            self.set_cursor(ctx, ch.sel);
+        } else {
+            self.say(ctx, "Put the cursor in a table first");
+        }
+    }
+    fn add_row(&mut self, ctx: &egui::Context) {
+        let sel = self.selection(ctx);
+        if let Some(ch) = edit::table_enter(&mut self.doc_mut().text, sel.1) {
+            self.set_cursor(ctx, ch.sel);
+        } else {
+            self.say(ctx, "Put the cursor in a table first");
+        }
+    }
+
+    fn open_link_dialog(&mut self, ctx: &egui::Context) {
+        if self.mode == Mode::Reading {
+            self.mode = Mode::Live;
+        }
+        let sel = self.selection(ctx);
+        let (a, b) = (sel.0.min(sel.1), sel.0.max(sel.1));
+        let text = &self.doc().text;
+        let byte = edit::byte_at(text, b);
+        if let Some((s, e, label, url)) = markdown::link_at(text, byte) {
+            self.link = Some(LinkDialog {
+                label: markdown::plain_text(&label),
+                url,
+                replace: Some((s, e)),
+                sel,
+                focused: false,
+            });
+        } else {
+            let picked: String = text.chars().skip(a).take(b - a).collect();
+            let looks_like_url = picked.starts_with("http://") || picked.starts_with("https://");
+            self.link = Some(LinkDialog {
+                label: if looks_like_url { String::new() } else { picked.clone() },
+                url: if looks_like_url { picked } else { "https://".into() },
+                replace: None,
+                sel: (a, b),
+                focused: false,
+            });
+        }
+    }
+
+    fn link_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = &mut self.link else { return };
+        let mut result: Option<Option<String>> = None; // Some(Some(md)) apply, Some(None) cancel
+        let mut remove = false;
+        egui::Modal::new(Id::unique("link-dialog")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(if dlg.replace.is_some() { "Edit link" } else { "Add link" });
+            ui.add_space(6.0);
+            egui::Grid::new("link-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.label("Text");
+                let r = ui.add(TextEdit::singleline(&mut dlg.label).desired_width(280.0).hint_text("Words to show"));
+                if !dlg.focused {
+                    if dlg.label.is_empty() {
+                        r.request_focus();
+                    }
+                }
+                ui.end_row();
+                ui.label("Address");
+                let r2 = ui.add(TextEdit::singleline(&mut dlg.url).desired_width(280.0).hint_text("https://…"));
+                if !dlg.focused {
+                    if !dlg.label.is_empty() {
+                        r2.request_focus();
+                    }
+                    dlg.focused = true;
+                }
+                ui.end_row();
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ok = ui.button("  OK  ").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                if ok {
+                    let url = dlg.url.trim().to_string();
+                    let label = if dlg.label.trim().is_empty() { url.clone() } else { dlg.label.trim().to_string() };
+                    if url.is_empty() || url == "https://" {
+                        result = Some(Some(label));
+                    } else {
+                        result = Some(Some(format!("[{label}]({})", url.replace(' ', "%20"))));
+                    }
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    result = Some(None);
+                }
+                if dlg.replace.is_some() && ui.button("Remove link").clicked() {
+                    remove = true;
+                    result = Some(Some(dlg.label.clone()));
+                }
+            });
+        });
+        let _ = remove;
+        if let Some(r) = result {
+            let dlg = self.link.take().unwrap();
+            let doc = self.doc_mut();
+            if let Some(md) = r {
+                let (start, end) = match dlg.replace {
+                    Some((s, e)) => (s, e),
+                    None => (edit::byte_at(&doc.text, dlg.sel.0), edit::byte_at(&doc.text, dlg.sel.1)),
+                };
+                doc.text.replace_range(start..end, &md);
+                let c = edit::char_at(&doc.text, start) + md.chars().count();
+                doc.set_cursor(ctx, (c, c));
+            } else {
+                doc.set_cursor(ctx, dlg.sel);
+            }
+        }
+    }
+
+    /// Formatting at the cursor, for lighting up toolbar buttons.
+    fn current_format(&self, ctx: &egui::Context) -> (markdown::Flags, Option<LineKind>, bool) {
+        let (_, c) = self.selection(ctx);
+        let text = &self.doc().text;
+        let b = edit::byte_at(text, c);
+        let lines = markdown::lines(text);
+        let Some(l) = lines.iter().find(|l| b >= l.range.start && b <= l.range.end) else {
+            return (Default::default(), None, false);
+        };
+        let raw = &text[l.range.clone()];
+        let cs = l.content_start.min(raw.len());
+        let off = (b - l.range.start).saturating_sub(cs);
+        if b - l.range.start < cs || matches!(l.kind, LineKind::Code | LineKind::Fence) {
+            return (Default::default(), Some(l.kind), l.kind == LineKind::Code);
+        }
+        let content = &raw[cs..];
+        (markdown::flags_at(content, off), Some(l.kind), markdown::code_at(content, off))
+    }
+
+    // ------------------------------------------------------------ input
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let cmd = Modifiers::COMMAND;
+        let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
+        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&sc(m, k)));
+        if hit(cmd | Modifiers::SHIFT, Key::S) {
+            self.save(ctx, true);
+        }
+        if hit(cmd, Key::S) {
+            self.save(ctx, false);
+        }
+        if hit(cmd, Key::O) {
+            self.do_open(ctx, None);
+        }
+        if hit(cmd, Key::N) {
+            self.new_tab(ctx);
+        }
+        if hit(cmd, Key::W) {
+            self.close_current(ctx);
+        }
+        // Ctrl (not ⌘) on every platform, as in web browsers.
+        let ctrl = Modifiers::CTRL;
+        if hit(ctrl | Modifiers::SHIFT, Key::Tab) || hit(ctrl, Key::PageUp) {
+            self.cycle_tab(ctx, true);
+        }
+        if hit(ctrl, Key::Tab) || hit(ctrl, Key::PageDown) {
+            self.cycle_tab(ctx, false);
+        }
+        if hit(cmd, Key::P) {
+            self.export_pdf(ctx, None);
+        }
+        if hit(cmd, Key::B) {
+            self.bold(ctx);
+        }
+        if hit(cmd, Key::I) {
+            self.italic(ctx);
+        }
+        if hit(cmd, Key::K) {
+            self.open_link_dialog(ctx);
+        }
+        if hit(cmd | Modifiers::SHIFT, Key::X) {
+            self.strike(ctx);
+        }
+        if hit(cmd, Key::E) {
+            self.code(ctx);
+        }
+        for (k, n) in [(Key::Num1, 1), (Key::Num2, 2), (Key::Num3, 3), (Key::Num4, 4)] {
+            if hit(cmd, k) {
+                self.block(ctx, Block::Heading(n));
+            }
+        }
+        if hit(cmd, Key::Num0) {
+            self.block(ctx, Block::Paragraph);
+        }
+        if hit(cmd | Modifiers::SHIFT, Key::Num8) {
+            self.block(ctx, Block::Bullet);
+        }
+        if hit(cmd | Modifiers::SHIFT, Key::Num7) {
+            self.block(ctx, Block::Numbered);
+        }
+        if hit(cmd, Key::Slash) {
+            self.mode = match self.mode {
+                Mode::Live => Mode::Source,
+                Mode::Source => Mode::Reading,
+                Mode::Reading => Mode::Live,
+            };
+        }
+
+        // Keys that behave like a word processor.
+        let doc = self.doc();
+        let id = doc.editor_id();
+        if self.mode == Mode::Reading || !ctx.memory(|m| m.has_focus(id)) {
+            return;
+        }
+        let sel = doc.selection(ctx);
+        if sel.0 != sel.1 {
+            return;
+        }
+        let c = sel.0;
+        let pressed = |k: Key, m: Modifiers| ctx.input(|i| i.key_pressed(k) && i.modifiers.matches_exact(m));
+        let mut t = doc.text.clone();
+        let mut done: Option<(Change, Key, Modifiers)> = None;
+        if pressed(Key::Enter, Modifiers::NONE) {
+            let r = edit::table_enter(&mut t, c)
+                .or_else(|| edit::block_start_enter(&mut t, c))
+                .or_else(|| edit::list_enter(&mut t, c));
+            done = r.map(|ch| (ch, Key::Enter, Modifiers::NONE));
+        } else if pressed(Key::Tab, Modifiers::NONE) {
+            let r = edit::table_tab(&mut t, c, false).or_else(|| edit::indent_line(&mut t, c, false));
+            done = r.map(|ch| (ch, Key::Tab, Modifiers::NONE));
+        } else if pressed(Key::Tab, Modifiers::SHIFT) {
+            let r = edit::table_tab(&mut t, c, true).or_else(|| edit::indent_line(&mut t, c, true));
+            done = r.map(|ch| (ch, Key::Tab, Modifiers::SHIFT));
+        } else if self.mode == Mode::Live && pressed(Key::Backspace, Modifiers::NONE) {
+            done = edit::smart_backspace(&mut t, c, &doc.mask).map(|ch| (ch, Key::Backspace, Modifiers::NONE));
+        } else if self.mode == Mode::Live && pressed(Key::Delete, Modifiers::NONE) {
+            done = edit::smart_delete(&mut t, c, &doc.mask).map(|ch| (ch, Key::Delete, Modifiers::NONE));
+        }
+        if let Some((ch, key, m)) = done {
+            ctx.input_mut(|i| i.consume_key(m, key));
+            let doc = self.doc_mut();
+            doc.text = t;
+            doc.set_cursor(ctx, ch.sel);
+        }
+    }
 
     fn apply_visuals(&mut self, ctx: &egui::Context) {
         if self.applied_dark == Some(self.dark) {
@@ -833,7 +995,8 @@ impl EditorApp {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let t = format!("{}{} — Markdown Writer", if self.dirty() { "● " } else { "" }, self.doc_name());
+        let doc = self.doc();
+        let t = format!("{}{} — Markdown Writer", if doc.dirty() { "● " } else { "" }, doc.name());
         if t != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(t.clone()));
             self.title = t;
@@ -881,11 +1044,11 @@ impl EditorApp {
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if ui.button("New").clicked() {
-                    self.request(&ctx, Pending::New);
+                if ui.button("New Tab").clicked() {
+                    self.new_tab(&ctx);
                 }
                 if ui.button("Open…").clicked() {
-                    self.request(&ctx, Pending::Open(None));
+                    self.do_open(&ctx, None);
                 }
                 ui.menu_button("Open Recent", |ui| {
                     if self.recent.is_empty() {
@@ -911,9 +1074,12 @@ impl EditorApp {
                         }
                     }
                     if let Some(p) = chosen {
-                        self.request(&ctx, Pending::Open(Some(p)));
+                        self.do_open(&ctx, Some(p));
                     }
                 });
+                if ui.button("Close Tab").clicked() {
+                    self.close_current(&ctx);
+                }
                 ui.separator();
                 if ui.button("Save").clicked() {
                     self.save(&ctx, false);
@@ -1118,10 +1284,10 @@ impl EditorApp {
         ui.add_space(10.0);
         ui.label(RichText::new("OUTLINE").size(11.0).color(p.muted).strong());
         ui.add_space(4.0);
-        let heads = markdown::outline(&self.text);
+        let heads = markdown::outline(&self.doc().text);
         let cursor = self.selection(&ctx).1;
         let current = heads.iter().rposition(|h| h.2 <= cursor);
-        egui::ScrollArea::vertical().id_salt("outline").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("outline", self.doc().id)).auto_shrink([false, false]).show(ui, |ui| {
             if heads.is_empty() {
                 ui.label(RichText::new("Headings you write will appear here.").color(p.muted).italics());
             }
@@ -1138,7 +1304,7 @@ impl EditorApp {
                         if self.mode != Mode::Reading {
                             self.set_cursor(&ctx, (*at, *at));
                         }
-                        self.scroll_to = Some(*at);
+                        self.doc_mut().scroll_to = Some(*at);
                     }
                 });
             }
@@ -1148,12 +1314,13 @@ impl EditorApp {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = self.palette();
-        let st = markdown::stats(&self.text);
+        let doc = self.doc();
+        let st = markdown::stats(&doc.text);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let small = |s: String| RichText::new(s).size(12.0).color(p.muted);
-            let state = if self.dirty() { "Edited" } else { "Saved" };
-            ui.label(RichText::new(self.doc_name()).size(12.0).color(p.text).strong());
+            let state = if doc.dirty() { "Edited" } else { "Saved" };
+            ui.label(RichText::new(doc.name()).size(12.0).color(p.text).strong());
             ui.label(small(state.to_string()));
             let now = ctx.input(|i| i.time);
             if let Some((m, until)) = &self.message {
@@ -1179,18 +1346,20 @@ impl EditorApp {
 
     fn page(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let id = Self::editor_id();
         let look = self.look();
         let p = look.palette;
         let mode = self.mode;
-        self.ensure_pictures(&ctx);
-        let sizes = self.picture_sizes();
-        let prev_cursor = self.selection(&ctx).1;
-        let text_before = self.text.len();
+        let doc = &mut self.docs[self.active];
+        let id = doc.editor_id();
+        doc.ensure_pictures(&ctx);
+        let sizes = doc.picture_sizes();
+        let prev_cursor = doc.selection(&ctx).1;
+        let text_before = doc.text.len();
 
         let viewport_h = ui.available_height();
-        let mut area = egui::ScrollArea::vertical().id_salt("page-scroll").auto_shrink([false, false]);
-        if std::mem::take(&mut self.scroll_top) {
+        // Each tab keeps its own scroll position.
+        let mut area = egui::ScrollArea::vertical().id_salt(("page-scroll", doc.id)).auto_shrink([false, false]);
+        if std::mem::take(&mut doc.scroll_top) {
             area = area.vertical_scroll_offset(0.0);
         }
         area.show(ui, |ui| {
@@ -1232,7 +1401,7 @@ impl EditorApp {
                                 ui.ctx().fonts_mut(|f| f.layout_job(job))
                             };
                             let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
-                            let output = TextEdit::multiline(&mut self.text)
+                            let output = TextEdit::multiline(&mut doc.text)
                                 .id(id)
                                 .frame(Frame::NONE)
                                 .hint_text(hint)
@@ -1243,11 +1412,11 @@ impl EditorApp {
                                 .layouter(&mut layouter)
                                 .show(ui);
 
-                            self.mask = if mode == Mode::Live { style::hidden_mask(&output.galley.job) } else { Vec::new() };
+                            doc.mask = if mode == Mode::Live { style::hidden_mask(&output.galley.job) } else { Vec::new() };
 
-                            let lines = markdown::lines(&self.text);
+                            let lines = markdown::lines(&doc.text);
                             let decos = style::decorations(
-                                &self.text,
+                                &doc.text,
                                 &lines,
                                 &output.galley,
                                 output.galley_pos,
@@ -1276,7 +1445,7 @@ impl EditorApp {
                                         }
                                         Shape::Vec(v)
                                     }
-                                    Deco::Image { rect, url } => match self.pictures.get(url) {
+                                    Deco::Image { rect, url } => match doc.pictures.get(url) {
                                         Some(Picture::Loaded { tex, .. }) => Shape::image(
                                             tex.id(),
                                             *rect,
@@ -1297,18 +1466,18 @@ impl EditorApp {
                                 ctx.input(|i| (if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None }, i.modifiers.command));
                             if let Some(pos) = click {
                                 if let Some(h) = decos.hits.iter().find(|h| h.rect.contains(pos)) {
-                                    edit::toggle_task(&mut self.text, lines[h.line].start_char);
+                                    edit::toggle_task(&mut doc.text, lines[h.line].start_char);
                                 } else if (command || mode == Mode::Reading) && output.galley_pos.y <= pos.y {
                                     // Ctrl/⌘-click (or any click while reading) opens a link.
                                     let ci = output.galley.cursor_from_pos(pos - output.galley_pos).index.0;
-                                    let b = edit::byte_at(&self.text, ci);
-                                    if let Some((_, _, _, url)) = markdown::link_at(&self.text, b) {
+                                    let b = edit::byte_at(&doc.text, ci);
+                                    if let Some((_, _, _, url)) = markdown::link_at(&doc.text, b) {
                                         ctx.open_url(egui::OpenUrl::new_tab(url));
                                     }
                                 }
                             }
 
-                            if let Some(ci) = self.scroll_to.take() {
+                            if let Some(ci) = doc.scroll_to.take() {
                                 let r = output
                                     .galley
                                     .pos_from_cursor(CCursor::new(ci))
@@ -1321,21 +1490,21 @@ impl EditorApp {
             });
 
         if mode == Mode::Live && ctx.memory(|m| m.has_focus(id)) {
-            let changed = self.text.len() != text_before;
+            let changed = doc.text.len() != text_before;
             if changed {
-                let c = self.selection(&ctx).1;
-                if let Some(n) = edit::cleanup_empty(&mut self.text, c) {
-                    self.set_cursor(&ctx, (n, n));
-                    self.mask.clear();
+                let c = doc.selection(&ctx).1;
+                if let Some(n) = edit::cleanup_empty(&mut doc.text, c) {
+                    doc.set_cursor(&ctx, (n, n));
+                    doc.mask.clear();
                 }
             }
-            self.fix_cursor(&ctx, prev_cursor, changed);
+            doc.fix_cursor(&ctx, prev_cursor, changed);
         }
     }
 
     fn pending_dialog(&mut self, ctx: &egui::Context) {
-        let Some(action) = self.pending.clone() else { return };
-        let name = self.doc_name();
+        let Some(action) = self.pending else { return };
+        let name = self.doc().name();
         let mut choice = None;
         egui::Modal::new(Id::unique("save-changes")).show(ctx, |ui| {
             ui.set_width(340.0);
@@ -1359,16 +1528,109 @@ impl EditorApp {
             Some(0) => {
                 self.pending = None;
                 if self.save(ctx, false) {
-                    self.run(ctx, action);
+                    self.request(ctx, action);
+                } else {
+                    self.cancel_pending();
                 }
             }
             Some(1) => {
                 self.pending = None;
-                self.saved_text = self.text.clone();
-                self.run(ctx, action);
+                match action {
+                    Pending::Close(_) => {
+                        let i = self.active;
+                        self.close_tab(ctx, i);
+                    }
+                    Pending::Quit => {
+                        self.doc_mut().discard = true;
+                        self.request(ctx, action);
+                    }
+                }
             }
-            Some(_) => self.pending = None,
+            Some(_) => self.cancel_pending(),
             None => {}
+        }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending = None;
+        for d in &mut self.docs {
+            d.discard = false;
+        }
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = self.palette();
+        let hover_fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        let close_fill = ui.visuals().widgets.hovered.bg_fill;
+        let scroll_active = std::mem::take(&mut self.tab_scroll);
+        let mut activate = None;
+        let mut close = None;
+        let mut new = false;
+        egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, d) in self.docs.iter().enumerate() {
+                    let on = i == self.active;
+                    let color = if on { p.text } else { p.muted };
+                    let title = if d.dirty() { format!("● {}", d.name()) } else { d.name() };
+                    let mut job = LayoutJob::simple_singleline(title, FontId::proportional(13.0), color);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(200.0);
+                    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+                    let close_size = 18.0;
+                    let size = Vec2::new(12.0 + galley.size().x + 6.0 + close_size + 6.0, 28.0);
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    // Registered after the tab, so it sits on top and gets the click.
+                    let close_rect = Rect::from_center_size(
+                        Pos2::new(rect.right() - 6.0 - close_size / 2.0, rect.center().y),
+                        Vec2::splat(close_size),
+                    );
+                    let close_resp = ui.interact(close_rect, Id::unique(("tab-close", d.id)), Sense::click());
+                    let near = resp.contains_pointer();
+
+                    let painter = ui.painter();
+                    if on {
+                        painter.rect(rect, CornerRadius::same(6), p.page_bg, Stroke::new(1.0, p.page_border), egui::StrokeKind::Inside);
+                        painter.line_segment(
+                            [rect.left_bottom() + Vec2::new(8.0, -1.5), rect.right_bottom() + Vec2::new(-8.0, -1.5)],
+                            Stroke::new(2.0, p.accent),
+                        );
+                    } else if near {
+                        painter.rect_filled(rect, CornerRadius::same(6), hover_fill);
+                    }
+                    painter.galley(Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                    if on || near {
+                        if close_resp.hovered() {
+                            painter.circle_filled(close_rect.center(), close_size / 2.0, close_fill);
+                        }
+                        painter.text(close_rect.center(), Align2::CENTER_CENTER, "×", FontId::proportional(15.0), color);
+                    }
+
+                    let tip = d.path.as_ref().map(|q| q.to_string_lossy().to_string()).unwrap_or_else(|| "Not saved yet".into());
+                    let resp = resp.on_hover_text(tip);
+                    if close_resp.on_hover_text("Close  (Ctrl/⌘ W)").clicked() || resp.middle_clicked() {
+                        close = Some(d.id);
+                    } else if resp.clicked() {
+                        activate = Some(i);
+                    }
+                    if on && scroll_active {
+                        resp.scroll_to_me(None);
+                    }
+                }
+                let plus = egui::Button::new(RichText::new("+").size(17.0).color(p.muted)).frame(false).min_size(Vec2::new(28.0, 28.0));
+                if ui.add(plus).on_hover_text("New tab  (Ctrl/⌘ N)").clicked() {
+                    new = true;
+                }
+            });
+        });
+        if let Some(i) = activate {
+            self.switch_tab(&ctx, i);
+        }
+        if let Some(id) = close {
+            self.request(&ctx, Pending::Close(id));
+        }
+        if new {
+            self.new_tab(&ctx);
         }
     }
 }
@@ -1387,27 +1649,39 @@ impl eframe::App for EditorApp {
 
         if self.first_frame {
             self.first_frame = false;
-            let end = self.text.chars().count();
+            let end = self.doc().text.chars().count();
             if self.shot.is_none() {
                 self.set_cursor(&ctx, (end, end));
             }
         }
 
-        // Closing with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty() && self.shot.is_none() {
+        // Closing with unsaved changes asks first, one document at a time.
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.shot.is_none()
+            && self.docs.iter().any(|d| d.dirty())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.pending = Some(Pending::Quit);
+            if self.pending.is_none() {
+                self.request(&ctx, Pending::Quit);
+            }
         }
 
-        // Files dropped on the window open.
-        let dropped: Option<PathBuf> = ctx.input(|i| {
-            i.raw.dropped_files.iter().find_map(|f| {
-                let p = f.path();
-                (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
-            })
+        // Files dropped on the window open, each in its own tab.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| {
+                    let p = f.path();
+                    (!p.as_os_str().is_empty()).then(|| p.to_path_buf())
+                })
+                .collect()
         });
-        if let Some(p) = dropped {
-            self.request(&ctx, Pending::Open(Some(p)));
+        if self.pending.is_none() {
+            for p in dropped {
+                self.do_open(&ctx, Some(p));
+            }
         }
 
         if self.pending.is_none() && self.link.is_none() {
@@ -1434,6 +1708,14 @@ impl eframe::App for EditorApp {
                 .frame(Frame::new().fill(bar_fill).inner_margin(Margin::symmetric(14, 6)).stroke(Stroke::new(1.0, p.page_border)))
                 .show(ui, |ui| self.outline(ui));
         }
+        egui::Panel::top("tabs")
+            .frame(Frame::new().fill(p.window_bg).inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 6,
+                bottom: 0,
+            }))
+            .show(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(p.window_bg))
             .show(ui, |ui| self.page(ui));

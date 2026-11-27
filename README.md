@@ -19,7 +19,8 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
   - **PDF** (A4): uses the same layout as the screen, with the real fonts embedded so text stays sharp and selectable. The PDF writer is part of this project, with no external PDF library.
   - **Web page**: a self-contained HTML file.
 - **Appearance**: light and dark themes, sans-serif (default) or serif font, and a text size from 12 to 26. Proper bold and italic faces are loaded from the system fonts (Georgia and similar on macOS and Windows, DejaVu or Liberation on Linux). If none are found, egui's built-in font is used.
-- **Files**: New, Open, Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
+- **Tabs**: open several documents at once, each in its own tab with its own cursor, undo history and scroll position. A dot marks a tab with unsaved changes. Middle-click or × closes a tab, and quitting asks about each unsaved document in turn. Opening a file that's already open switches to its tab.
+- **Files**: New, Open (several files at once), Save, Save As, a recent documents list (the last 10), drag-and-drop to open, and a warning before unsaved changes are lost.
 
 ## Building and running
 
@@ -28,6 +29,7 @@ You need a recent stable Rust toolchain.
 ```sh
 cargo run --release                 # opens with a sample document
 cargo run --release -- notes.md     # opens a file
+cargo run --release -- a.md b.md    # opens each file in its own tab
 ```
 
 The binary is `target/release/markdown-writer`.
@@ -36,7 +38,7 @@ The binary is `target/release/markdown-writer`.
 
 | Option | Purpose |
 | --- | --- |
-| `<file>` | Document to open |
+| `<file>…` | Documents to open, each in its own tab |
 | `--view <live\|source\|reading>` | View to start in (`markdown` also means source) |
 | `--dark` | Start with the dark theme |
 | `--screenshot <file.png>` | Render the window to a PNG without taking focus, then quit |
@@ -58,7 +60,9 @@ Unit tests cover the editing operations in `edit.rs` and the recent documents li
 
 | Shortcut | Action |
 | --- | --- |
-| Cmd+N / Cmd+O | New / Open |
+| Cmd+N / Cmd+O | New tab / Open |
+| Cmd+W | Close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab (also Ctrl+PageDown / Ctrl+PageUp) |
 | Cmd+S / Cmd+Shift+S | Save / Save As |
 | Cmd+P | Export as PDF |
 | Cmd+B / Cmd+I | Bold / Italic |
@@ -77,7 +81,7 @@ Unit tests cover the editing operations in `edit.rs` and the recent documents li
 | File | What it does |
 | --- | --- |
 | [`src/main.rs`](src/main.rs) | Reads the command-line options and sets up the window |
-| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, outline, status bar, editor page, dialogs, file handling, shortcuts |
+| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, tabs, outline, status bar, editor page, dialogs, file handling, shortcuts |
 | [`src/markdown.rs`](src/markdown.rs) | A small, forgiving Markdown parser: classifies lines and inline spans, builds the outline and word counts, and exports HTML |
 | [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
 | [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |

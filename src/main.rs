@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     let mut screenshot: Option<PathBuf> = None;
-    let mut open: Option<PathBuf> = None;
+    let mut open: Vec<PathBuf> = Vec::new();
     let mut start = app::Startup::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -27,7 +27,7 @@ fn main() -> eframe::Result {
         } else if a == "--view" {
             start.view = args.next();
         } else if !a.starts_with("--") {
-            open = Some(PathBuf::from(a));
+            open.push(PathBuf::from(a));
         }
     }
 
