@@ -46,6 +46,15 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 This builds the release binary and writes `target\installer\MarkdownWriter-<version>-setup.exe`, taking the version from `Cargo.toml`. The installer is defined in [`installer/markdown-writer.iss`](installer/markdown-writer.iss). It installs for the current user without administrator rights, or for everyone if chosen. It adds a Start menu shortcut and, optionally, a desktop shortcut and an "Open with" entry for `.md` and `.markdown` files. It can be removed from Windows Settings like any other app.
 
+### Mac app
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin   # once
+sh installer/build-mac.sh
+```
+
+This builds a universal `Markdown Writer.app` (Apple silicon and Intel) and a disk image, `target/mac/MarkdownWriter-<version>-mac.dmg`, taking the version from `Cargo.toml`. The app is signed ad hoc, not with an Apple Developer ID, so the first time it's opened macOS asks you to allow it in System Settings → Privacy & Security.
+
 ### Command-line options
 
 | Option | Purpose |
@@ -78,7 +87,7 @@ Unit tests cover the editing operations in `edit.rs`, finding and replacing in `
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab (also Ctrl+PageDown / Ctrl+PageUp) |
 | Cmd+S / Cmd+Shift+S | Save / Save As |
 | Cmd+Z / Cmd+Y (or Cmd+Shift+Z) | Undo / Redo |
-| Cmd+F / Cmd+H | Find / Find and replace |
+| Cmd+F / Cmd+H | Find / Find and replace (Cmd+Option+F on macOS, where Cmd+H hides the app) |
 | Enter / Shift+Enter, F3 / Shift+F3 | Next / previous match |
 | Esc | Close the find bar |
 | Cmd+P | Export as PDF |
@@ -93,15 +102,25 @@ Unit tests cover the editing operations in `edit.rs`, finding and replacing in `
 | Cmd+/ | Switch view (Visual → Markdown → Reading) |
 | Tab / Shift+Tab | Nest or un-nest a list item, or move between table cells |
 
+On macOS the menus are in the menu bar at the top of the screen, as in other Mac apps, and follow Mac conventions:
+
+| Shortcut | Action |
+| --- | --- |
+| Cmd+G / Cmd+Shift+G | Find next / previous |
+| Cmd+Shift+] / Cmd+Shift+[ | Next / previous tab |
+| Cmd+= / Cmd+- | Bigger / smaller text |
+| Cmd+Q, Cmd+M, Ctrl+Cmd+F | Quit, minimise, full screen |
+
 ## Project layout
 
 | File | What it does |
 | --- | --- |
 | [`src/main.rs`](src/main.rs) | Reads the command-line options and sets up the window |
-| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, tabs, find bar, outline, status bar, editor page, dialogs, file handling, shortcuts |
+| [`src/app.rs`](src/app.rs) | The application: in-window menus (Windows and Linux), toolbar, tabs, find bar, outline, status bar, editor page, dialogs, file handling, shortcuts |
 | [`src/markdown.rs`](src/markdown.rs) | A small, forgiving Markdown parser: classifies lines and inline spans, builds the outline and word counts, and exports HTML |
 | [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
 | [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |
+| [`src/macmenu.rs`](src/macmenu.rs) | The native macOS menu bar (built with `muda`) |
 | [`src/find.rs`](src/find.rs) | Finding and replacing text, with match-case and whole-word options |
 | [`src/history.rs`](src/history.rs) | Undo and redo: records each change and groups typing into words |
 | [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
@@ -126,7 +145,9 @@ Set `MDW_CONFIG_DIR` to use a different folder.
 - `image`: PNG, JPEG and GIF loading, and saving screenshots
 - `ttf-parser`: reading font glyphs for PDF embedding
 - `miniz_oxide`: compressing PDF streams
-- `winit` (macOS only): opens the screenshot window without taking focus
+- `winit` (macOS only): turns off winit's default menu, and opens the screenshot window without taking focus
+- `muda` (macOS only): the native menu bar
+- `arboard` (macOS only): reads the clipboard for the Edit menu's Paste
 - `winresource` (Windows build only): adds the icon to the .exe, using the Windows SDK's resource compiler
 
 ## License
