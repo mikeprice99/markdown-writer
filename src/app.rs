@@ -2231,6 +2231,8 @@ impl eframe::App for EditorApp {
             dark: self.dark,
             face: self.face,
             recent: &self.recent,
+            can_undo: self.doc().history.can_undo(),
+            can_redo: self.doc().history.can_redo(),
         });
     }
 

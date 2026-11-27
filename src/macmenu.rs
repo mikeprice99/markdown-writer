@@ -65,6 +65,8 @@ pub struct State<'a> {
     pub dark: bool,
     pub face: Face,
     pub recent: &'a [PathBuf],
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 const CMD: Modifiers = Modifiers::SUPER;
@@ -103,6 +105,8 @@ pub struct MacMenu {
     fonts: Vec<(Face, CheckMenuItem)>,
     outline: CheckMenuItem,
     dark: CheckMenuItem,
+    undo: MenuItem,
+    redo: MenuItem,
     recent_menu: Submenu,
     /// The list the Open Recent menu was last built from.
     recent_shown: Option<Vec<PathBuf>>,
@@ -156,6 +160,8 @@ impl MacMenu {
         .ok();
 
         let edit = Submenu::new("Edit", true);
+        let undo = it.item("Undo", key(CMD, Code::KeyZ), Command::Undo);
+        let redo = it.item("Redo", key(CMD | SHIFT, Code::KeyZ), Command::Redo);
         let find = Submenu::new("Find", true);
         find.append_items(&[
             &it.item("Find…", key(CMD, Code::KeyF), Command::Find),
@@ -165,8 +171,8 @@ impl MacMenu {
         ])
         .ok();
         edit.append_items(&[
-            &it.item("Undo", key(CMD, Code::KeyZ), Command::Undo),
-            &it.item("Redo", key(CMD | SHIFT, Code::KeyZ), Command::Redo),
+            &undo,
+            &redo,
             &sep(),
             &it.item("Cut", key(CMD, Code::KeyX), Command::Cut),
             &it.item("Copy", key(CMD, Code::KeyC), Command::Copy),
@@ -281,6 +287,8 @@ impl MacMenu {
             fonts,
             outline,
             dark,
+            undo,
+            redo,
             recent_menu,
             recent_shown: None,
             recent_ids: Vec::new(),
@@ -307,6 +315,14 @@ impl MacMenu {
         }
         tick(&self.outline, s.outline);
         tick(&self.dark, s.dark);
+        // A greyed-out item leaves its key to the window, so undo still works
+        // in the find box when the document has nothing to undo.
+        if self.undo.is_enabled() != s.can_undo {
+            self.undo.set_enabled(s.can_undo);
+        }
+        if self.redo.is_enabled() != s.can_redo {
+            self.redo.set_enabled(s.can_redo);
+        }
 
         if self.recent_shown.as_deref() != Some(s.recent) {
             self.rebuild_recent(s.recent);
