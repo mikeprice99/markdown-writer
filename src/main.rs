@@ -4,6 +4,7 @@ mod app;
 mod edit;
 mod find;
 mod fonts;
+mod history;
 #[cfg(target_os = "macos")]
 mod macmenu;
 #[cfg(target_os = "macos")]

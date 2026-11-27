@@ -15,6 +15,7 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
 - **Tables**: insert a table, Tab between cells, Enter adds a row, and the Insert menu adds rows and columns.
 - **Pictures**: insert PNG, JPEG or GIF images, which are shown inline.
 - **Find and replace**: a find bar above the page highlights every match as you type and counts them. It can match case or whole words only, and replaces one match at a time or all of them. It searches the current tab.
+- **Undo and redo**: takes back any change, typed or made with the toolbar, menus, list keys or find and replace. Typing is undone a word at a time. Each tab has its own history.
 - **Outline panel**: lists the document's headings. Click one to jump to it.
 - **Export**
   - **PDF** (A4): uses the same layout as the screen, with the real fonts embedded so text stays sharp and selectable. The PDF writer is part of this project, with no external PDF library.
@@ -73,7 +74,7 @@ The screenshot and export options are used for testing. They don't change the re
 cargo test
 ```
 
-Unit tests cover the editing operations in `edit.rs`, finding and replacing in `find.rs`, and the recent documents list.
+Unit tests cover the editing operations in `edit.rs`, finding and replacing in `find.rs`, undo and redo in `history.rs`, and the recent documents list.
 
 ## Keyboard shortcuts
 
@@ -85,6 +86,7 @@ Unit tests cover the editing operations in `edit.rs`, finding and replacing in `
 | Cmd+W | Close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab (also Ctrl+PageDown / Ctrl+PageUp) |
 | Cmd+S / Cmd+Shift+S | Save / Save As |
+| Cmd+Z / Cmd+Y (or Cmd+Shift+Z) | Undo / Redo |
 | Cmd+F / Cmd+H | Find / Find and replace (Cmd+Option+F on macOS, where Cmd+H hides the app) |
 | Enter / Shift+Enter, F3 / Shift+F3 | Next / previous match |
 | Esc | Close the find bar |
@@ -121,6 +123,7 @@ On macOS the menus are in the menu bar at the top of the screen, as in other Mac
 | [`src/macmenu.rs`](src/macmenu.rs) | The native macOS menu bar (built with `muda`) |
 | [`src/macopen.rs`](src/macopen.rs) | Receives documents opened from Finder on macOS |
 | [`src/find.rs`](src/find.rs) | Finding and replacing text, with match-case and whole-word options |
+| [`src/history.rs`](src/history.rs) | Undo and redo: records each change and groups typing into words |
 | [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
 | [`src/fonts.rs`](src/fonts.rs) | Finds and loads system fonts for real bold and italic text |
 | [`src/recent.rs`](src/recent.rs) | Saves and loads the recent documents list |
