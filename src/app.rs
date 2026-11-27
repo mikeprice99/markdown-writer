@@ -1,5 +1,6 @@
 use crate::edit::{self, Block, Change};
 use crate::find;
+use crate::history::History;
 use crate::fonts::{self, Available, Face};
 use crate::markdown::{self, LineKind};
 use crate::pdf;
@@ -132,12 +133,14 @@ struct Doc {
     scroll_top: bool,
     /// While quitting: the person chose "Don't Save" for this one.
     discard: bool,
+    history: History,
 }
 
 impl Doc {
     fn new(id: u64, text: String, path: Option<PathBuf>) -> Self {
         Self {
             id,
+            history: History::new(&text),
             saved_text: text.clone(),
             text,
             path,
@@ -564,6 +567,29 @@ impl EditorApp {
     fn close_current(&mut self, ctx: &egui::Context) {
         let id = self.doc().id;
         self.request(ctx, Pending::Close(id));
+    }
+
+    // ------------------------------------------------------------ undo
+
+    /// Undo (or redo) the last change in the current tab.
+    fn undo(&mut self, ctx: &egui::Context, redo: bool) {
+        let reading = self.mode == Mode::Reading;
+        let doc = self.doc_mut();
+        let snap = if redo { doc.history.redo() } else { doc.history.undo() };
+        let Some(snap) = snap else {
+            self.say(ctx, if redo { "Nothing to redo" } else { "Nothing to undo" });
+            return;
+        };
+        let len = snap.text.chars().count();
+        let sel = (snap.sel.0.min(len), snap.sel.1.min(len));
+        doc.text = snap.text;
+        doc.mask.clear();
+        doc.reveal = Some(sel.1);
+        if reading {
+            doc.select(ctx, sel);
+        } else {
+            doc.set_cursor(ctx, sel);
+        }
     }
 
     // ------------------------------------------------------------ find and replace
@@ -1057,6 +1083,14 @@ impl EditorApp {
         if in_find {
             return;
         }
+        // Undo is the app's, not the text box's, so it also takes back
+        // formatting, list keys and replacing.
+        if hit(cmd | Modifiers::SHIFT, Key::Z) || hit(cmd, Key::Y) {
+            self.undo(ctx, true);
+        }
+        if hit(cmd, Key::Z) {
+            self.undo(ctx, false);
+        }
         if hit(cmd, Key::B) {
             self.bold(ctx);
         }
@@ -1257,6 +1291,14 @@ impl EditorApp {
                 }
             });
             ui.menu_button("Edit", |ui| {
+                let (can_undo, can_redo) = (self.doc().history.can_undo(), self.doc().history.can_redo());
+                if ui.add_enabled(can_undo, egui::Button::new("Undo").shortcut_text(ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)))).clicked() {
+                    self.undo(&ctx, false);
+                }
+                if ui.add_enabled(can_redo, egui::Button::new("Redo").shortcut_text(ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y)))).clicked() {
+                    self.undo(&ctx, true);
+                }
+                ui.separator();
                 if ui.button("Find…").clicked() {
                     self.open_find(&ctx, false);
                 }
@@ -1359,6 +1401,15 @@ impl EditorApp {
                     .on_hover_text(tip)
                     .clicked()
             };
+            let (can_undo, can_redo) = (self.doc().history.can_undo(), self.doc().history.can_redo());
+            let size = Vec2::new(30.0, 26.0);
+            if ui.add_enabled(can_undo, egui::Button::new(RichText::new("⟲").size(16.0)).min_size(size)).on_hover_text("Undo  (Ctrl/⌘ Z)").clicked() {
+                self.undo(&ctx, false);
+            }
+            if ui.add_enabled(can_redo, egui::Button::new(RichText::new("⟳").size(16.0)).min_size(size)).on_hover_text("Redo  (Ctrl/⌘ Y)").clicked() {
+                self.undo(&ctx, true);
+            }
+            ui.separator();
             for (n, label) in [(1u8, "H1"), (2, "H2"), (3, "H3")] {
                 if btn(ui, RichText::new(label).strong(), &format!("Heading {n}  (Ctrl/⌘ {n})"), kind == Some(LineKind::Heading(n))) {
                     self.block(&ctx, Block::Heading(n));
@@ -2087,5 +2138,11 @@ impl eframe::App for EditorApp {
 
         self.pending_dialog(&ctx);
         self.link_dialog(&ctx);
+
+        // Record this frame's changes for undo.
+        let time = ctx.input(|i| i.time);
+        let sel = self.selection(&ctx);
+        let doc = self.doc_mut();
+        doc.history.observe(&doc.text, sel, time);
     }
 }

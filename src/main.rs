@@ -4,6 +4,7 @@ mod app;
 mod edit;
 mod find;
 mod fonts;
+mod history;
 mod markdown;
 mod pdf;
 mod recent;
