@@ -104,6 +104,9 @@ Unit tests cover the editing operations in `edit.rs`, finding and replacing in `
 | [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
 | [`src/fonts.rs`](src/fonts.rs) | Finds and loads system fonts for real bold and italic text |
 | [`src/recent.rs`](src/recent.rs) | Saves and loads the recent documents list |
+| [`build.rs`](build.rs) | On Windows, builds the icon and version details into the .exe |
+| [`assets/`](assets/) | The app icon (`icon.ico`, `icon.png`) and `make_icon.py`, which draws it (needs Pillow) |
+| [`installer/`](installer/) | The Windows installer: Inno Setup script and build script |
 
 The recent documents list is stored in `recent.txt` in the platform's settings folder:
 
@@ -121,6 +124,7 @@ Set `MDW_CONFIG_DIR` to use a different folder.
 - `ttf-parser`: reading font glyphs for PDF embedding
 - `miniz_oxide`: compressing PDF streams
 - `winit` (macOS only): opens the screenshot window without taking focus
+- `winresource` (Windows build only): adds the icon to the .exe, using the Windows SDK's resource compiler
 
 ## License
 

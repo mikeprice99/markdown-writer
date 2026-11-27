@@ -11,6 +11,16 @@ mod style;
 
 use std::path::PathBuf;
 
+/// The icon shown in the title bar and taskbar (drawn by assets/make_icon.py).
+fn window_icon() -> Option<eframe::egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?.into_rgba8();
+    Some(eframe::egui::IconData {
+        width: img.width(),
+        height: img.height(),
+        rgba: img.into_raw(),
+    })
+}
+
 fn main() -> eframe::Result {
     let mut screenshot: Option<PathBuf> = None;
     let mut open: Vec<PathBuf> = Vec::new();
@@ -39,6 +49,9 @@ fn main() -> eframe::Result {
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     let mut options = eframe::NativeOptions::default();
     if screenshot.is_some() {
