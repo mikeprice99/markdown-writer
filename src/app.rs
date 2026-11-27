@@ -231,6 +231,12 @@ pub struct EditorApp {
     recent: Vec<PathBuf>,
     /// Picture-taking or test export: don't touch the recent list.
     quiet: bool,
+    /// The menus in the bar at the top of the screen.
+    #[cfg(target_os = "macos")]
+    mac_menu: crate::macmenu::MacMenu,
+    /// Menu choices waiting for this frame.
+    #[cfg(target_os = "macos")]
+    menu_queue: Vec<crate::macmenu::Command>,
 }
 
 impl EditorApp {
@@ -273,6 +279,10 @@ impl EditorApp {
             export_pdf: start.export_pdf,
             recent: recent::load(),
             quiet,
+            #[cfg(target_os = "macos")]
+            mac_menu: crate::macmenu::MacMenu::install(&cc.egui_ctx),
+            #[cfg(target_os = "macos")]
+            menu_queue: Vec::new(),
         };
         let mut all_ok = true;
         for p in open {
@@ -1195,8 +1205,59 @@ impl EditorApp {
         }
     }
 
+    /// Carry out a choice from the Mac menu bar. Cut, copy, paste, undo and
+    /// select all are passed to the text boxes in `raw_input_hook` instead.
+    #[cfg(target_os = "macos")]
+    fn menu_command(&mut self, ctx: &egui::Context, cmd: crate::macmenu::Command) {
+        use crate::macmenu::Command as C;
+        match cmd {
+            C::NewTab => self.new_tab(ctx),
+            C::Open => self.do_open(ctx, None),
+            C::OpenRecent(p) => self.do_open(ctx, Some(p)),
+            C::ClearRecent => recent::clear(&mut self.recent),
+            C::CloseTab => self.close_current(ctx),
+            C::Save => {
+                self.save(ctx, false);
+            }
+            C::SaveAs => {
+                self.save(ctx, true);
+            }
+            C::ExportPdf => self.export_pdf(ctx, None),
+            C::ExportHtml => self.export_html(ctx),
+            C::Quit => self.request(ctx, Pending::Quit),
+            C::Find => self.open_find(ctx, false),
+            C::Replace => self.open_find(ctx, true),
+            C::FindNext => self.find_step(ctx, false),
+            C::FindPrevious => self.find_step(ctx, true),
+            C::Bold => self.bold(ctx),
+            C::Italic => self.italic(ctx),
+            C::Strike => self.strike(ctx),
+            C::Code => self.code(ctx),
+            C::Link => self.open_link_dialog(ctx),
+            C::Block(b) => self.block(ctx, b),
+            C::Picture => self.insert_picture(ctx),
+            C::Table => self.insert_table(ctx),
+            C::TableRow => self.add_row(ctx),
+            C::TableColumn => self.add_column(ctx),
+            C::CodeBlock => self.insert(ctx, "```\n\n```", 4),
+            C::Divider => self.insert(ctx, "---\n", 4),
+            C::View(m) => self.mode = m,
+            C::Outline => self.show_outline = !self.show_outline,
+            C::Dark => self.dark = !self.dark,
+            C::Font(f) => self.face = f,
+            C::Bigger => self.size = (self.size + 1.0).min(26.0),
+            C::Smaller => self.size = (self.size - 1.0).max(12.0),
+            C::NextTab => self.cycle_tab(ctx, false),
+            C::PreviousTab => self.cycle_tab(ctx, true),
+            C::Undo | C::Redo | C::Cut | C::Copy | C::Paste | C::SelectAll => {}
+        }
+    }
+
     // ------------------------------------------------------------ panels
 
+    /// The menus drawn inside the window. A Mac uses the menu bar at the top
+    /// of the screen instead (see `macmenu`).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
@@ -1805,7 +1866,7 @@ impl EditorApp {
                     };
                     let col = if r.hovered() { p.text } else { p.muted };
                     ui.painter().add(Shape::line(pts, Stroke::new(1.5, col)));
-                    if r.on_hover_text("Replace  (Ctrl/⌘ H)").clicked() {
+                    if r.on_hover_text(if cfg!(target_os = "macos") { "Replace  (⌘⌥F)" } else { "Replace  (Ctrl H)" }).clicked() {
                         self.find.show_replace = !self.find.show_replace;
                     }
 
@@ -2038,6 +2099,14 @@ impl eframe::App for EditorApp {
             }
         }
 
+        // Menu choices wait while a dialog is open, like the shortcuts.
+        #[cfg(target_os = "macos")]
+        for cmd in std::mem::take(&mut self.menu_queue) {
+            if self.pending.is_none() && self.link.is_none() {
+                self.menu_command(&ctx, cmd);
+            }
+        }
+
         if self.pending.is_none() && self.link.is_none() {
             self.shortcuts(&ctx);
         }
@@ -2048,8 +2117,11 @@ impl eframe::App for EditorApp {
         egui::Panel::top("top")
             .frame(Frame::new().fill(bar_fill).inner_margin(Margin::symmetric(10, 6)).stroke(Stroke::new(1.0, p.page_border)))
             .show(ui, |ui| {
-                self.menu_bar(ui);
-                ui.add_space(2.0);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.menu_bar(ui);
+                    ui.add_space(2.0);
+                }
                 self.toolbar(ui);
             });
         egui::Panel::bottom("status")
@@ -2087,5 +2159,49 @@ impl eframe::App for EditorApp {
 
         self.pending_dialog(&ctx);
         self.link_dialog(&ctx);
+
+        #[cfg(target_os = "macos")]
+        self.mac_menu.sync(&crate::macmenu::State {
+            mode: self.mode,
+            outline: self.show_outline,
+            dark: self.dark,
+            face: self.face,
+            recent: &self.recent,
+        });
+    }
+
+    /// Mac menu choices that edit text become the same events the keys would
+    /// have made, so they reach whichever text box has the keyboard (the menu
+    /// takes those keys before the window sees them).
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        use crate::macmenu::Command as C;
+        let cmd_key = |key: Key, shift: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers {
+                mac_cmd: true,
+                command: true,
+                shift,
+                ..Default::default()
+            },
+        };
+        for cmd in self.mac_menu.poll() {
+            match cmd {
+                C::Undo => raw.events.push(cmd_key(Key::Z, false)),
+                C::Redo => raw.events.push(cmd_key(Key::Z, true)),
+                C::SelectAll => raw.events.push(cmd_key(Key::A, false)),
+                C::Cut => raw.events.push(egui::Event::Cut),
+                C::Copy => raw.events.push(egui::Event::Copy),
+                C::Paste => {
+                    if let Some(text) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+                        raw.events.push(egui::Event::Paste(text));
+                    }
+                }
+                other => self.menu_queue.push(other),
+            }
+        }
     }
 }

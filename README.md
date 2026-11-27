@@ -76,7 +76,7 @@ Unit tests cover the editing operations in `edit.rs`, finding and replacing in `
 | Cmd+W | Close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab (also Ctrl+PageDown / Ctrl+PageUp) |
 | Cmd+S / Cmd+Shift+S | Save / Save As |
-| Cmd+F / Cmd+H | Find / Find and replace |
+| Cmd+F / Cmd+H | Find / Find and replace (Cmd+Option+F on macOS, where Cmd+H hides the app) |
 | Enter / Shift+Enter, F3 / Shift+F3 | Next / previous match |
 | Esc | Close the find bar |
 | Cmd+P | Export as PDF |
@@ -91,15 +91,25 @@ Unit tests cover the editing operations in `edit.rs`, finding and replacing in `
 | Cmd+/ | Switch view (Visual → Markdown → Reading) |
 | Tab / Shift+Tab | Nest or un-nest a list item, or move between table cells |
 
+On macOS the menus are in the menu bar at the top of the screen, as in other Mac apps, and follow Mac conventions:
+
+| Shortcut | Action |
+| --- | --- |
+| Cmd+G / Cmd+Shift+G | Find next / previous |
+| Cmd+Shift+] / Cmd+Shift+[ | Next / previous tab |
+| Cmd+= / Cmd+- | Bigger / smaller text |
+| Cmd+Q, Cmd+M, Ctrl+Cmd+F | Quit, minimise, full screen |
+
 ## Project layout
 
 | File | What it does |
 | --- | --- |
 | [`src/main.rs`](src/main.rs) | Reads the command-line options and sets up the window |
-| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, tabs, find bar, outline, status bar, editor page, dialogs, file handling, shortcuts |
+| [`src/app.rs`](src/app.rs) | The application: in-window menus (Windows and Linux), toolbar, tabs, find bar, outline, status bar, editor page, dialogs, file handling, shortcuts |
 | [`src/markdown.rs`](src/markdown.rs) | A small, forgiving Markdown parser: classifies lines and inline spans, builds the outline and word counts, and exports HTML |
 | [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
 | [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |
+| [`src/macmenu.rs`](src/macmenu.rs) | The native macOS menu bar (built with `muda`) |
 | [`src/find.rs`](src/find.rs) | Finding and replacing text, with match-case and whole-word options |
 | [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
 | [`src/fonts.rs`](src/fonts.rs) | Finds and loads system fonts for real bold and italic text |
@@ -123,7 +133,9 @@ Set `MDW_CONFIG_DIR` to use a different folder.
 - `image`: PNG, JPEG and GIF loading, and saving screenshots
 - `ttf-parser`: reading font glyphs for PDF embedding
 - `miniz_oxide`: compressing PDF streams
-- `winit` (macOS only): opens the screenshot window without taking focus
+- `winit` (macOS only): turns off winit's default menu, and opens the screenshot window without taking focus
+- `muda` (macOS only): the native menu bar
+- `arboard` (macOS only): reads the clipboard for the Edit menu's Paste
 - `winresource` (Windows build only): adds the icon to the .exe, using the Windows SDK's resource compiler
 
 ## License

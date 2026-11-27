@@ -4,6 +4,8 @@ mod app;
 mod edit;
 mod find;
 mod fonts;
+#[cfg(target_os = "macos")]
+mod macmenu;
 mod markdown;
 mod pdf;
 mod recent;
@@ -61,14 +63,19 @@ fn main() -> eframe::Result {
         {
             viewport = viewport.with_window_level(eframe::egui::WindowLevel::AlwaysOnBottom);
         }
-        #[cfg(target_os = "macos")]
-        {
-            options.event_loop_builder = Some(Box::new(|builder| {
-                use winit::platform::macos::EventLoopBuilderExtMacOS;
-                builder.with_activate_ignoring_other_apps(false);
-            }));
-        }
         options.run_and_return = true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The app puts in its own menu bar (see macmenu.rs).
+        let quiet = screenshot.is_some();
+        options.event_loop_builder = Some(Box::new(move |builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+            if quiet {
+                builder.with_activate_ignoring_other_apps(false);
+            }
+        }));
     }
     options.viewport = viewport;
 
