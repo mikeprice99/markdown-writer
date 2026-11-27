@@ -1806,10 +1806,13 @@ name = "markdown-writer"
 version = "0.1.1"
 dependencies = [
  "arboard",
+ "block2 0.6.2",
  "eframe",
  "image",
  "miniz_oxide 0.8.9",
  "muda",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "rfd",
  "ttf-parser",
  "winit",

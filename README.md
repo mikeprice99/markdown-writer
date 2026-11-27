@@ -52,7 +52,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin   # once
 sh installer/build-mac.sh
 ```
 
-This builds a universal `Markdown Writer.app` (Apple silicon and Intel) and a disk image, `target/mac/MarkdownWriter-<version>-mac.dmg`, taking the version from `Cargo.toml`. The app is signed ad hoc, not with an Apple Developer ID, so the first time it's opened macOS asks you to allow it in System Settings → Privacy & Security.
+This builds a universal `Markdown Writer.app` (Apple silicon and Intel) and a disk image, `target/mac/MarkdownWriter-<version>-mac.dmg`, taking the version from `Cargo.toml`. The app registers itself for `.md`, `.markdown` and `.mdown` files, so they can be opened from Finder by double-clicking (once it's the default app for them), with Open With, or by dropping them on the Dock icon. The app is signed ad hoc, not with an Apple Developer ID, so the first time it's opened macOS asks you to allow it in System Settings → Privacy & Security.
 
 ### Command-line options
 
@@ -119,6 +119,7 @@ On macOS the menus are in the menu bar at the top of the screen, as in other Mac
 | [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
 | [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |
 | [`src/macmenu.rs`](src/macmenu.rs) | The native macOS menu bar (built with `muda`) |
+| [`src/macopen.rs`](src/macopen.rs) | Receives documents opened from Finder on macOS |
 | [`src/find.rs`](src/find.rs) | Finding and replacing text, with match-case and whole-word options |
 | [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
 | [`src/fonts.rs`](src/fonts.rs) | Finds and loads system fonts for real bold and italic text |
@@ -145,6 +146,7 @@ Set `MDW_CONFIG_DIR` to use a different folder.
 - `winit` (macOS only): turns off winit's default menu, and opens the screenshot window without taking focus
 - `muda` (macOS only): the native menu bar
 - `arboard` (macOS only): reads the clipboard for the Edit menu's Paste
+- `objc2`, `objc2-foundation`, `block2` (macOS only): receive documents opened from Finder
 - `winresource` (Windows build only): adds the icon to the .exe, using the Windows SDK's resource compiler
 
 ## License

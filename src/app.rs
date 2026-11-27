@@ -242,6 +242,8 @@ pub struct EditorApp {
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Vec<PathBuf>, screenshot: Option<PathBuf>, start: Startup) -> Self {
         let fonts = fonts::install(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
+        crate::macopen::set_waker(&cc.egui_ctx);
         let quiet = screenshot.is_some() || start.export_pdf.is_some();
         let mut app = Self {
             docs: vec![Doc::new(0, SAMPLE.to_string(), None)],
@@ -2095,6 +2097,11 @@ impl eframe::App for EditorApp {
         });
         if self.pending.is_none() {
             for p in dropped {
+                self.do_open(&ctx, Some(p));
+            }
+            // Documents opened from Finder (they wait while a dialog is open).
+            #[cfg(target_os = "macos")]
+            for p in crate::macopen::take() {
                 self.do_open(&ctx, Some(p));
             }
         }

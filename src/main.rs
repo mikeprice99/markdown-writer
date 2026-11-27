@@ -6,6 +6,8 @@ mod find;
 mod fonts;
 #[cfg(target_os = "macos")]
 mod macmenu;
+#[cfg(target_os = "macos")]
+mod macopen;
 mod markdown;
 mod pdf;
 mod recent;
@@ -78,6 +80,9 @@ fn main() -> eframe::Result {
         }));
     }
     options.viewport = viewport;
+
+    #[cfg(target_os = "macos")]
+    macopen::listen();
 
     eframe::run_native(
         "Markdown Writer",
