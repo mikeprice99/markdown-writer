@@ -2,6 +2,7 @@
 
 mod app;
 mod edit;
+mod find;
 mod fonts;
 mod markdown;
 mod pdf;
@@ -24,6 +25,8 @@ fn main() -> eframe::Result {
             start.dark = true;
         } else if a == "--export-pdf" {
             start.export_pdf = args.next().map(PathBuf::from);
+        } else if a == "--find" {
+            start.find = args.next();
         } else if a == "--view" {
             start.view = args.next();
         } else if !a.starts_with("--") {

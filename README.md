@@ -14,6 +14,7 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
 - **Lists that behave like a word processor**: Enter continues a list and ends it on an empty item. Tab and Shift+Tab nest and un-nest items. Clicking a check box ticks a to-do item.
 - **Tables**: insert a table, Tab between cells, Enter adds a row, and the Insert menu adds rows and columns.
 - **Pictures**: insert PNG, JPEG or GIF images, which are shown inline.
+- **Find and replace**: a find bar above the page highlights every match as you type and counts them. It can match case or whole words only, and replaces one match at a time or all of them. It searches the current tab.
 - **Outline panel**: lists the document's headings. Click one to jump to it.
 - **Export**
   - **PDF** (A4): uses the same layout as the screen, with the real fonts embedded so text stays sharp and selectable. The PDF writer is part of this project, with no external PDF library.
@@ -41,6 +42,7 @@ The binary is `target/release/markdown-writer`.
 | `<file>…` | Documents to open, each in its own tab |
 | `--view <live\|source\|reading>` | View to start in (`markdown` also means source) |
 | `--dark` | Start with the dark theme |
+| `--find <text>` | Start with the find bar open, searching for the text |
 | `--screenshot <file.png>` | Render the window to a PNG without taking focus, then quit |
 | `--export-pdf <file.pdf>` | Export the document to a PDF, then quit |
 
@@ -52,7 +54,7 @@ The screenshot and export options are used for testing. They don't change the re
 cargo test
 ```
 
-Unit tests cover the editing operations in `edit.rs` and the recent documents list.
+Unit tests cover the editing operations in `edit.rs`, finding and replacing in `find.rs`, and the recent documents list.
 
 ## Keyboard shortcuts
 
@@ -64,6 +66,9 @@ Unit tests cover the editing operations in `edit.rs` and the recent documents li
 | Cmd+W | Close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab (also Ctrl+PageDown / Ctrl+PageUp) |
 | Cmd+S / Cmd+Shift+S | Save / Save As |
+| Cmd+F / Cmd+H | Find / Find and replace |
+| Enter / Shift+Enter, F3 / Shift+F3 | Next / previous match |
+| Esc | Close the find bar |
 | Cmd+P | Export as PDF |
 | Cmd+B / Cmd+I | Bold / Italic |
 | Cmd+Shift+X | Strikethrough |
@@ -81,10 +86,11 @@ Unit tests cover the editing operations in `edit.rs` and the recent documents li
 | File | What it does |
 | --- | --- |
 | [`src/main.rs`](src/main.rs) | Reads the command-line options and sets up the window |
-| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, tabs, outline, status bar, editor page, dialogs, file handling, shortcuts |
+| [`src/app.rs`](src/app.rs) | The application: menus, toolbar, tabs, find bar, outline, status bar, editor page, dialogs, file handling, shortcuts |
 | [`src/markdown.rs`](src/markdown.rs) | A small, forgiving Markdown parser: classifies lines and inline spans, builds the outline and word counts, and exports HTML |
 | [`src/style.rs`](src/style.rs) | Turns Markdown into styled egui text and the shapes drawn around it (bullets, check boxes, quote bars, table grids, pictures). The screen and the PDF use the same layout. |
 | [`src/edit.rs`](src/edit.rs) | Text editing operations: wrap and unwrap formatting, block changes, list and table behaviour, Backspace and Delete that understand hidden symbols |
+| [`src/find.rs`](src/find.rs) | Finding and replacing text, with match-case and whole-word options |
 | [`src/pdf.rs`](src/pdf.rs) | A minimal PDF writer with font embedding, image embedding and compression |
 | [`src/fonts.rs`](src/fonts.rs) | Finds and loads system fonts for real bold and italic text |
 | [`src/recent.rs`](src/recent.rs) | Saves and loads the recent documents list |

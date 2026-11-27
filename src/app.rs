@@ -1,4 +1,5 @@
 use crate::edit::{self, Block, Change};
+use crate::find;
 use crate::fonts::{self, Available, Face};
 use crate::markdown::{self, LineKind};
 use crate::pdf;
@@ -92,6 +93,26 @@ pub struct Startup {
     pub view: Option<String>,
     /// Export the document to this PDF and quit (used for testing).
     pub export_pdf: Option<PathBuf>,
+    /// Start with the find bar open, searching for this.
+    pub find: Option<String>,
+}
+
+const FIND_ID: &str = "find-query";
+const REPLACE_ID: &str = "find-replace";
+
+/// The find and replace bar. One for the window; it searches the current tab.
+#[derive(Default)]
+struct FindBar {
+    open: bool,
+    show_replace: bool,
+    query: String,
+    replace: String,
+    opts: find::Options,
+    /// Put the keyboard in the search box (and select its text) next frame.
+    focus_query: bool,
+    /// The match last gone to: (document id, match). The Reading view has no
+    /// selection, so this is where searching carries on from there.
+    at: Option<(u64, (usize, usize))>,
 }
 
 /// One open document: a tab.
@@ -106,6 +127,8 @@ struct Doc {
     /// Which characters were hidden symbols in the last frame.
     mask: Vec<bool>,
     scroll_to: Option<usize>,
+    /// Scroll just enough to show this character (a search match).
+    reveal: Option<usize>,
     scroll_top: bool,
     /// While quitting: the person chose "Don't Save" for this one.
     discard: bool,
@@ -121,6 +144,7 @@ impl Doc {
             pictures: HashMap::new(),
             mask: Vec::new(),
             scroll_to: None,
+            reveal: None,
             scroll_top: true,
             discard: false,
         }
@@ -167,11 +191,16 @@ impl Doc {
     }
 
     fn set_cursor(&self, ctx: &egui::Context, sel: (usize, usize)) {
+        self.select(ctx, sel);
+        ctx.memory_mut(|m| m.request_focus(self.editor_id()));
+    }
+
+    /// Set the editor's selection without moving the keyboard focus to it.
+    fn select(&self, ctx: &egui::Context, sel: (usize, usize)) {
         let id = self.editor_id();
         let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(sel.0), CCursor::new(sel.1))));
         egui::TextEdit::store_state(ctx, id, state);
-        ctx.memory_mut(|m| m.request_focus(id));
     }
 }
 
@@ -196,6 +225,7 @@ pub struct EditorApp {
     first_frame: bool,
     applied_dark: Option<bool>,
     link: Option<LinkDialog>,
+    find: FindBar,
     export_pdf: Option<PathBuf>,
     /// Recently used documents, newest first.
     recent: Vec<PathBuf>,
@@ -235,6 +265,11 @@ impl EditorApp {
             first_frame: true,
             applied_dark: None,
             link: None,
+            find: FindBar {
+                open: start.find.is_some(),
+                query: start.find.unwrap_or_default(),
+                ..Default::default()
+            },
             export_pdf: start.export_pdf,
             recent: recent::load(),
             quiet,
@@ -529,6 +564,111 @@ impl EditorApp {
     fn close_current(&mut self, ctx: &egui::Context) {
         let id = self.doc().id;
         self.request(ctx, Pending::Close(id));
+    }
+
+    // ------------------------------------------------------------ find and replace
+
+    fn matches(&self) -> Vec<(usize, usize)> {
+        find::find_all(&self.doc().text, &self.find.query, self.find.opts)
+    }
+
+    /// The selection with its start first.
+    fn sorted_selection(&self, ctx: &egui::Context) -> (usize, usize) {
+        let (a, b) = self.selection(ctx);
+        (a.min(b), a.max(b))
+    }
+
+    /// Show the find bar. Selected text (on one line) becomes the search.
+    fn open_find(&mut self, ctx: &egui::Context, replace: bool) {
+        let (a, b) = self.sorted_selection(ctx);
+        if a != b {
+            let picked: String = self.doc().text.chars().skip(a).take(b - a).collect();
+            if !picked.contains('\n') && picked.chars().count() <= 200 {
+                self.find.query = picked;
+            }
+        }
+        self.find.open = true;
+        self.find.show_replace = replace;
+        self.find.focus_query = true;
+    }
+
+    fn close_find(&mut self, ctx: &egui::Context) {
+        self.find.open = false;
+        self.focus_editor(ctx);
+    }
+
+    /// Where searching carries on from: the selection, or in the Reading
+    /// view (which has none) the match last gone to.
+    fn find_anchor(&self, ctx: &egui::Context) -> (usize, usize) {
+        match self.find.at {
+            Some((id, m)) if self.mode == Mode::Reading && id == self.doc().id => m,
+            _ => self.sorted_selection(ctx),
+        }
+    }
+
+    /// Select a match and scroll to it, leaving the keyboard where it is.
+    fn show_match(&mut self, ctx: &egui::Context, m: (usize, usize)) {
+        self.find.at = Some((self.doc().id, m));
+        let doc = self.doc_mut();
+        doc.select(ctx, m);
+        doc.reveal = Some(m.0);
+    }
+
+    /// Go to the next (or previous) match from the selection, wrapping around.
+    fn find_step(&mut self, ctx: &egui::Context, back: bool) {
+        if self.find.query.is_empty() {
+            self.open_find(ctx, false);
+            return;
+        }
+        let ms = self.matches();
+        let (a, b) = self.find_anchor(ctx);
+        match if back { find::prev(&ms, a) } else { find::next(&ms, b) } {
+            Some(m) => self.show_match(ctx, m),
+            None => self.say(ctx, "No matches"),
+        }
+    }
+
+    /// While typing a search: go to the first match from where the selection starts.
+    fn find_as_you_type(&mut self, ctx: &egui::Context) {
+        let ms = self.matches();
+        let (a, _) = self.find_anchor(ctx);
+        if let Some(m) = find::next(&ms, a) {
+            self.show_match(ctx, m);
+        }
+    }
+
+    /// Replace the selected match, then go to the next one. When no match is
+    /// selected, just go to the next one.
+    fn replace_one(&mut self, ctx: &egui::Context) {
+        let sel = self.find_anchor(ctx);
+        if sel.0 != sel.1 && self.matches().contains(&sel) {
+            if self.mode == Mode::Reading {
+                self.mode = Mode::Live;
+            }
+            let with = self.find.replace.clone();
+            let doc = self.doc_mut();
+            let (s, e) = (edit::byte_at(&doc.text, sel.0), edit::byte_at(&doc.text, sel.1));
+            doc.text.replace_range(s..e, &with);
+            let end = sel.0 + with.chars().count();
+            doc.select(ctx, (end, end));
+        }
+        self.find_step(ctx, false);
+    }
+
+    fn replace_all(&mut self, ctx: &egui::Context) {
+        let (text, n) = find::replace_all(&self.doc().text, &self.find.query, &self.find.replace, self.find.opts);
+        if n == 0 {
+            self.say(ctx, "No matches");
+            return;
+        }
+        if self.mode == Mode::Reading {
+            self.mode = Mode::Live;
+        }
+        let doc = self.doc_mut();
+        doc.text = text;
+        let (a, _) = doc.selection(ctx);
+        doc.select(ctx, (a, a));
+        self.say(ctx, format!("Replaced {n} {}", if n == 1 { "match" } else { "matches" }));
     }
 }
 
@@ -889,6 +1029,18 @@ impl EditorApp {
         if hit(cmd, Key::W) {
             self.close_current(ctx);
         }
+        if hit(cmd, Key::F) {
+            self.open_find(ctx, false);
+        }
+        if hit(cmd, Key::H) {
+            self.open_find(ctx, true);
+        }
+        if hit(Modifiers::SHIFT, Key::F3) {
+            self.find_step(ctx, true);
+        }
+        if hit(Modifiers::NONE, Key::F3) {
+            self.find_step(ctx, false);
+        }
         // Ctrl (not ⌘) on every platform, as in web browsers.
         let ctrl = Modifiers::CTRL;
         if hit(ctrl | Modifiers::SHIFT, Key::Tab) || hit(ctrl, Key::PageUp) {
@@ -899,6 +1051,11 @@ impl EditorApp {
         }
         if hit(cmd, Key::P) {
             self.export_pdf(ctx, None);
+        }
+        // Formatting keys act on the document, not on the find bar's boxes.
+        let in_find = ctx.memory(|m| m.has_focus(Id::unique(FIND_ID)) || m.has_focus(Id::unique(REPLACE_ID)));
+        if in_find {
+            return;
         }
         if hit(cmd, Key::B) {
             self.bold(ctx);
@@ -1097,6 +1254,21 @@ impl EditorApp {
                 ui.separator();
                 if ui.button("Quit").clicked() {
                     self.request(&ctx, Pending::Quit);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.button("Find…").clicked() {
+                    self.open_find(&ctx, false);
+                }
+                if ui.button("Replace…").clicked() {
+                    self.open_find(&ctx, true);
+                }
+                ui.separator();
+                if ui.button("Find Next").clicked() {
+                    self.find_step(&ctx, false);
+                }
+                if ui.button("Find Previous").clicked() {
+                    self.find_step(&ctx, true);
                 }
             });
             ui.menu_button("Format", |ui| {
@@ -1349,6 +1521,8 @@ impl EditorApp {
         let look = self.look();
         let p = look.palette;
         let mode = self.mode;
+        let search = (self.find.open && !self.find.query.is_empty()).then(|| (self.find.query.clone(), self.find.opts));
+        let anchor = self.find_anchor(&ctx);
         let doc = &mut self.docs[self.active];
         let id = doc.editor_id();
         doc.ensure_pictures(&ctx);
@@ -1456,7 +1630,26 @@ impl EditorApp {
                                     },
                                 }
                             };
-                            ui.painter().set(back_slot, Shape::Vec(decos.back.iter().map(to_shape).collect()));
+                            let mut back: Vec<Shape> = decos.back.iter().map(to_shape).collect();
+                            // Search matches behind the text. The current one is
+                            // also the selection, so it gets an outline on top.
+                            let mut ring = Vec::new();
+                            if let Some((query, opts)) = &search {
+                                let sel = anchor;
+                                let fill = Color32::from_rgba_unmultiplied(255, 205, 0, if p.dark { 60 } else { 90 });
+                                let edge = Stroke::new(1.5, Color32::from_rgb(0xF0, 0x8C, 0x00));
+                                for m in find::find_all(&doc.text, query, *opts).into_iter().take(5000) {
+                                    for r in match_rects(&output.galley, output.galley_pos, m) {
+                                        if m == sel {
+                                            ring.push(Shape::rect_stroke(r.expand(1.0), CornerRadius::same(3), edge, egui::StrokeKind::Outside));
+                                        } else {
+                                            back.push(Shape::rect_filled(r, CornerRadius::same(2), fill));
+                                        }
+                                    }
+                                }
+                            }
+                            ui.painter().set(back_slot, Shape::Vec(back));
+                            ui.painter().add(Shape::Vec(ring));
                             for d in &decos.front {
                                 ui.painter().add(to_shape(d));
                             }
@@ -1483,6 +1676,13 @@ impl EditorApp {
                                     .pos_from_cursor(CCursor::new(ci))
                                     .translate(output.galley_pos.to_vec2());
                                 ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 24.0)), Some(Align::Min));
+                            }
+                            if let Some(ci) = doc.reveal.take() {
+                                let r = output
+                                    .galley
+                                    .pos_from_cursor(CCursor::new(ci))
+                                    .translate(output.galley_pos.to_vec2());
+                                ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 60.0)), None);
                             }
                         });
                 });
@@ -1547,6 +1747,140 @@ impl EditorApp {
                 }
             }
             Some(_) => self.cancel_pending(),
+            None => {}
+        }
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        enum Act {
+            Next,
+            Prev,
+            Typed,
+            ReplaceOne,
+            ReplaceAll,
+            Close,
+        }
+        let ctx = ui.ctx().clone();
+        let p = self.palette();
+        let ms = self.matches();
+        let sel = self.find_anchor(&ctx);
+        let current = ms.iter().position(|m| *m == sel);
+        let (qid, rid) = (Id::unique(FIND_ID), Id::unique(REPLACE_ID));
+        if std::mem::take(&mut self.find.focus_query) {
+            let mut st = TextEdit::load_state(&ctx, qid).unwrap_or_default();
+            let n = self.find.query.chars().count();
+            st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(n))));
+            TextEdit::store_state(&ctx, qid, st);
+            ctx.memory_mut(|m| m.request_focus(qid));
+        }
+        let shift = ui.input(|i| i.modifiers.shift);
+        let enter = |ui: &egui::Ui| ui.input(|i| i.key_pressed(Key::Enter));
+        let toggle = |ui: &mut egui::Ui, on: &mut bool, label: RichText, tip: &str| -> bool {
+            let clicked = ui
+                .add(egui::Button::new(label).selected(*on).min_size(Vec2::new(28.0, 24.0)))
+                .on_hover_text(tip)
+                .clicked();
+            if clicked {
+                *on = !*on;
+            }
+            clicked
+        };
+        let small = |label: &str| egui::Button::new(label.to_string()).min_size(Vec2::new(28.0, 24.0));
+        let mut act = None;
+
+        Frame::new()
+            .fill(p.page_bg)
+            .stroke(Stroke::new(1.0, p.page_border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // A chevron that shows or hides the replace row.
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(20.0, 24.0), Sense::click());
+                    let c = rect.center();
+                    let pts = if self.find.show_replace {
+                        vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(0.0, 2.0), c + Vec2::new(4.0, -2.0)]
+                    } else {
+                        vec![c + Vec2::new(-2.0, -4.0), c + Vec2::new(2.0, 0.0), c + Vec2::new(-2.0, 4.0)]
+                    };
+                    let col = if r.hovered() { p.text } else { p.muted };
+                    ui.painter().add(Shape::line(pts, Stroke::new(1.5, col)));
+                    if r.on_hover_text("Replace  (Ctrl/⌘ H)").clicked() {
+                        self.find.show_replace = !self.find.show_replace;
+                    }
+
+                    let r = ui.add(TextEdit::singleline(&mut self.find.query).id(qid).desired_width(240.0).hint_text("Find"));
+                    if r.changed() {
+                        act = Some(Act::Typed);
+                    }
+                    if r.lost_focus() && enter(ui) {
+                        act = Some(if shift { Act::Prev } else { Act::Next });
+                        ctx.memory_mut(|m| m.request_focus(qid));
+                    }
+                    if toggle(ui, &mut self.find.opts.match_case, RichText::new("Aa"), "Match case") {
+                        act = Some(Act::Typed);
+                    }
+                    if toggle(ui, &mut self.find.opts.whole_word, RichText::new("ab").underline(), "Whole words only") {
+                        act = Some(Act::Typed);
+                    }
+                    let count = if self.find.query.is_empty() {
+                        String::new()
+                    } else if ms.is_empty() {
+                        "No results".into()
+                    } else if let Some(i) = current {
+                        format!("{} of {}", i + 1, ms.len())
+                    } else {
+                        format!("{} found", ms.len())
+                    };
+                    ui.add_sized([78.0, 20.0], egui::Label::new(RichText::new(count).size(12.0).color(p.muted)));
+                    let any = !ms.is_empty();
+                    if ui.add_enabled(any, small("↑")).on_hover_text("Previous match  (Shift+Enter, Shift+F3)").clicked() {
+                        act = Some(Act::Prev);
+                    }
+                    if ui.add_enabled(any, small("↓")).on_hover_text("Next match  (Enter, F3)").clicked() {
+                        act = Some(Act::Next);
+                    }
+                    if ui.add(small("×").frame(false)).on_hover_text("Close  (Esc)").clicked() {
+                        act = Some(Act::Close);
+                    }
+                });
+                if self.find.show_replace {
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        let r = ui.add(
+                            TextEdit::singleline(&mut self.find.replace)
+                                .id(rid)
+                                .desired_width(240.0)
+                                .hint_text("Replace with"),
+                        );
+                        if r.lost_focus() && enter(ui) {
+                            act = Some(Act::ReplaceOne);
+                            ctx.memory_mut(|m| m.request_focus(rid));
+                        }
+                        let any = !ms.is_empty();
+                        if ui
+                            .add_enabled(any, egui::Button::new("Replace"))
+                            .on_hover_text("Replace this match and go to the next  (Enter)")
+                            .clicked()
+                        {
+                            act = Some(Act::ReplaceOne);
+                        }
+                        if ui.add_enabled(any, egui::Button::new("Replace all")).clicked() {
+                            act = Some(Act::ReplaceAll);
+                        }
+                    });
+                }
+            });
+        if self.pending.is_none() && self.link.is_none() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            act = Some(Act::Close);
+        }
+        match act {
+            Some(Act::Next) => self.find_step(&ctx, false),
+            Some(Act::Prev) => self.find_step(&ctx, true),
+            Some(Act::Typed) => self.find_as_you_type(&ctx),
+            Some(Act::ReplaceOne) => self.replace_one(&ctx),
+            Some(Act::ReplaceAll) => self.replace_all(&ctx),
+            Some(Act::Close) => self.close_find(&ctx),
             None => {}
         }
     }
@@ -1635,6 +1969,23 @@ impl EditorApp {
     }
 }
 
+/// Screen rectangles covering the characters `a..b` of a laid-out page.
+fn match_rects(galley: &egui::Galley, origin: Pos2, (a, b): (usize, usize)) -> Vec<Rect> {
+    let at = |i: usize| galley.pos_from_cursor(CCursor::new(i)).translate(origin.to_vec2());
+    let same_row = |x: &Rect, y: &Rect| (x.min.y - y.min.y).abs() < 0.5;
+    let (s, e) = (at(a), at(b));
+    if same_row(&s, &e) {
+        return vec![Rect::from_min_max(s.min, e.max)];
+    }
+    // Wrapped over more than one line: one box per character.
+    (a..b)
+        .filter_map(|i| {
+            let (x, y) = (at(i), at(i + 1));
+            (same_row(&x, &y) && y.min.x > x.min.x).then(|| Rect::from_min_max(x.min, y.max))
+        })
+        .collect()
+}
+
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1652,6 +2003,9 @@ impl eframe::App for EditorApp {
             let end = self.doc().text.chars().count();
             if self.shot.is_none() {
                 self.set_cursor(&ctx, (end, end));
+            }
+            if self.find.open {
+                self.find_as_you_type(&ctx);
             }
         }
 
@@ -1716,6 +2070,17 @@ impl eframe::App for EditorApp {
                 bottom: 0,
             }))
             .show(ui, |ui| self.tab_bar(ui));
+        if self.find.open {
+            egui::Panel::top("find")
+                .show_separator_line(false)
+                .frame(Frame::new().fill(p.window_bg).inner_margin(Margin {
+                    left: 10,
+                    right: 10,
+                    top: 6,
+                    bottom: 0,
+                }))
+                .show(ui, |ui| self.find_bar(ui));
+        }
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(p.window_bg))
             .show(ui, |ui| self.page(ui));
