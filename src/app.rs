@@ -1689,20 +1689,50 @@ impl EditorApp {
                                 ui.ctx().fonts_mut(|f| f.layout_job(job))
                             };
                             let hint = RichText::new("Start writing…").color(p.muted).size(look.size);
-                            let output = TextEdit::multiline(&mut doc.text)
-                                .id(id)
-                                .frame(Frame::NONE)
-                                .hint_text(hint)
-                                .desired_width(content_w)
-                                .desired_rows(24)
-                                .lock_focus(true)
-                                .interactive(mode != Mode::Reading)
-                                .layouter(&mut layouter)
-                                .show(ui);
+                            let line_number_width = if mode == Mode::Reading {
+                                0.0
+                            } else {
+                                let digits = doc.text.split('\n').count().to_string().len();
+                                digits as f32 * look.size * 0.62 + 20.0
+                            };
+                            let editor_width = (content_w - line_number_width).max(120.0);
+                            let output = ui
+                                .horizontal(|ui| {
+                                    if line_number_width > 0.0 {
+                                        ui.add_space(line_number_width);
+                                    }
+                                    TextEdit::multiline(&mut doc.text)
+                                        .id(id)
+                                        .frame(Frame::NONE)
+                                        .hint_text(hint)
+                                        .desired_width(editor_width)
+                                        .desired_rows(24)
+                                        .lock_focus(true)
+                                        .interactive(mode != Mode::Reading)
+                                        .layouter(&mut layouter)
+                                        .show(ui)
+                                })
+                                .inner;
 
                             doc.mask = if mode == Mode::Live { style::hidden_mask(&output.galley.job) } else { Vec::new() };
 
                             let lines = markdown::lines(&doc.text);
+                            if line_number_width > 0.0 {
+                                let x = output.galley_pos.x - 8.0;
+                                for (index, line) in lines.iter().enumerate() {
+                                    let pos = output
+                                        .galley
+                                        .pos_from_cursor(CCursor::new(line.start_char))
+                                        .translate(output.galley_pos.to_vec2());
+                                    ui.painter().text(
+                                        Pos2::new(x, pos.min.y),
+                                        Align2::RIGHT_TOP,
+                                        (index + 1).to_string(),
+                                        FontId::monospace((look.size * 0.72).round()),
+                                        p.muted,
+                                    );
+                                }
+                            }
                             let decos = style::decorations(
                                 &doc.text,
                                 &lines,

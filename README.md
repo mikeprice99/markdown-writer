@@ -8,7 +8,7 @@ A desktop Markdown editor written in Rust, built on [egui](https://github.com/em
 
 - **Three views** (switch with `Cmd/Ctrl + /` or the View menu):
   - **Visual**: WYSIWYG editing with the Markdown symbols hidden. The cursor steps over them, and Backspace and Delete handle them for you.
-  - **Markdown source**: the raw text with light syntax colouring.
+  - **Markdown source**: the raw text with light syntax colouring. Line numbers appear in both editable views.
   - **Reading**: the finished page, read-only.
 - **Formatting**: bold, italic, strikethrough, inline code, links, headings 1–4, bulleted, numbered and to-do lists, quotes, code blocks and divider lines.
 - **Lists that behave like a word processor**: Enter continues a list and ends it on an empty item. Tab and Shift+Tab nest and un-nest items. Clicking a check box ticks a to-do item.

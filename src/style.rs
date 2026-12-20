@@ -165,9 +165,8 @@ fn table_widths(text: &str, lines: &[LineInfo], start: usize, look: &Look, env: 
         let raw = &text[lines[i].range.clone()];
         if !markdown::is_table_divider(raw) {
             let header = is_header_row(text, lines, i);
-            let pipes = markdown::pipe_positions(raw);
-            for k in 0..pipes.len().saturating_sub(1) {
-                let cell = &raw[pipes[k] + 1..pipes[k + 1]];
+            for (k, range) in markdown::table_cell_ranges(raw).iter().enumerate() {
+                let cell = &raw[range.clone()];
                 let cw = (env.measure)(cell_job(cell, look, header, row_h));
                 if w.len() <= k {
                     w.push(0.0);
@@ -269,24 +268,32 @@ pub fn layout(text: &str, look: &Look, mode: Mode, wrap_width: f32, env: &Env) -
                     let pipes = markdown::pipe_positions(raw);
                     let (bf, _) = look.font(body, false, false);
                     let pipe_fmt = fmt(bf.clone(), Color32::TRANSPARENT, row_h);
-                    let first = pipes.first().copied().unwrap_or(raw.len());
-                    if first > 0 {
-                        append_inline(&mut job, &raw[..first], look, body, header, false, p.text, false, row_h, false);
+                    let cells = markdown::table_cell_ranges(raw);
+                    let leading_pipe = pipes.first().copied().filter(|pp| raw[..*pp].trim().is_empty());
+                    let trailing_pipe = pipes
+                        .last()
+                        .copied()
+                        .filter(|pp| raw[*pp + 1..].trim().is_empty() && Some(*pp) != leading_pipe);
+                    if let Some(pp) = leading_pipe {
+                        if pp > 0 {
+                            append_inline(&mut job, &raw[..pp], look, body, header, false, p.text, false, row_h, false);
+                        }
+                        job.append("|", 0.0, pipe_fmt.clone());
                     }
                     let pad = body * 0.6;
-                    for (k, &pp) in pipes.iter().enumerate() {
-                        let lead = if k == 0 {
-                            0.0
-                        } else {
-                            let cell = &raw[pipes[k - 1] + 1..pp];
+                    for (k, range) in cells.iter().enumerate() {
+                        let cell = &raw[range.clone()];
+                        append_inline(&mut job, cell, look, body, header, false, if header { p.heading } else { p.text }, false, row_h, false);
+                        if k + 1 < cells.len() {
                             let cw = (env.measure)(cell_job(cell, look, header, row_h));
-                            table_cols.get(k - 1).map(|w| (w - cw).max(0.0)).unwrap_or(0.0) + pad
-                        };
-                        job.append("|", lead, pipe_fmt.clone());
-                        let end = pipes.get(k + 1).copied().unwrap_or(raw.len());
-                        let cell = &raw[pp + 1..end];
-                        if !cell.is_empty() {
-                            append_inline(&mut job, cell, look, body, header, false, if header { p.heading } else { p.text }, false, row_h, false);
+                            let lead = table_cols.get(k).map(|w| (w - cw).max(0.0)).unwrap_or(0.0) + pad;
+                            job.append("|", lead, pipe_fmt.clone());
+                        }
+                    }
+                    if let Some(pp) = trailing_pipe {
+                        job.append("|", 0.0, pipe_fmt);
+                        if pp + 1 < raw.len() {
+                            append_inline(&mut job, &raw[pp + 1..], look, body, header, false, p.text, false, row_h, false);
                         }
                     }
                     newline_fmt = fmt(bf, p.text, row_h);
@@ -576,15 +583,27 @@ pub fn decorations(
             LineKind::Table => {
                 if !markdown::is_table_divider(raw) {
                     let header = is_header_row(text, lines, idx);
-                    let xs: Vec<f32> = markdown::pipe_positions(raw)
-                        .into_iter()
+                    let pipes = markdown::pipe_positions(raw);
+                    let leading_pipe = pipes.first().copied().filter(|pp| raw[..*pp].trim().is_empty());
+                    let trailing_pipe = pipes
+                        .last()
+                        .copied()
+                        .filter(|pp| raw[*pp + 1..].trim().is_empty() && Some(*pp) != leading_pipe);
+                    let mut xs: Vec<f32> = pipes
+                        .iter()
                         .map(|pp| {
-                            let ci = l.start_char + raw[..pp].chars().count();
+                            let ci = l.start_char + raw[..*pp].chars().count();
                             let a = char_rect(galley, origin, ci).min.x;
                             let b = char_rect(galley, origin, ci + 1).min.x;
                             (a + b) / 2.0
                         })
                         .collect();
+                    if leading_pipe.is_none() {
+                        xs.insert(0, char_rect(galley, origin, l.start_char).min.x);
+                    }
+                    if trailing_pipe.is_none() {
+                        xs.push(char_rect(galley, origin, l.start_char + l.char_len).min.x);
+                    }
                     table.push((line_rect.min.y, line_rect.max.y, xs, header));
                 }
             }
